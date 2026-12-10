@@ -3,7 +3,7 @@ spec section 6; second account: framing decision log, 2026-11-16).
 
 Datasets (slug the same on every account, always private):
   src    medinterp-src           src/, scripts/, configs/, pyproject.toml as one archive (no data)
-  labels medinterp-labels        data/labels/, data/splits/
+  labels medinterp-labels        data/labels/, data/splits/, data/harvest_ids/ (images.parquet once it exists)
   acts   medinterp-umedpt-acts   archived UMedPT activations and the Stage 0.6 seeds (UMedPT-derived)
 
 The first call per account creates the dataset (private is Kaggle's default; ``-u`` is never passed),
