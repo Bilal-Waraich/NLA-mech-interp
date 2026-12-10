@@ -287,6 +287,8 @@ def _l1_probe(X_tr, y_tr, X_va, y_va, label: str = ""):
     best = None
     for C in C_GRID:
         clf = make_pipeline(StandardScaler(), _l1_logistic(C))
+        # Printed before the fit: a run cut off inside a fit would otherwise leave no trace of which one it was.
+        print(f"L1 fit {label} C={C}", file=sys.stderr, flush=True)
         start = time.perf_counter()
         clf.fit(X_tr, y_tr)
         seconds = time.perf_counter() - start

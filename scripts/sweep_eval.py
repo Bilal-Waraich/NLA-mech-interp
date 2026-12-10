@@ -15,7 +15,8 @@ train tokens, and the frozen-random-decoder run of phase 1n where it exists).
 ``--further`` adds the further measures of protocol section 4 (2026-11-25) at each setting's last checkpoint:
 joint seed overlap and PW-MCC per seed pair; per dictionary (trained runs and the matched-sparsity nulls)
 performance recovery, absorption on the CheXpert hierarchy and targeted ablation of confounders
-(``<out>/further/``). On the development data, latents and probes are selected on train (C tuned on val)
+(``<out>/further/``; each dictionary is also saved on its own under ``<out>/further/dictionaries/`` as
+soon as it is done, so a cut-off run can be resumed from there). On the development data, latents and probes are selected on train (C tuned on val)
 and measured on val, because the test split is not read here. P1.1 for the phase 3 architectures at
 their measured L0 goes to ``p11_architectures.csv``.
 ``--probes`` additionally runs ``stage0_metrics.py --protocol v1`` on the final checkpoints of the listed
@@ -483,6 +484,24 @@ def further_dictionary(name: str, kind: str, enc, ctx, keep, probes: RecoveryPro
     return out
 
 
+def cached_dictionary(path: Path, force: bool, compute) -> dict:
+    """The further measures of one dictionary, read from ``path`` if an earlier run saved them, else computed by
+    ``compute()`` and saved.
+
+    One file per dictionary, so that a run cut off by Kaggle's 12 h limit keeps every dictionary it finished. The
+    file is written under a temporary name and then renamed, so a cut-off write leaves no partial result.
+    ``force`` recomputes.
+    """
+    if path.exists() and not force:
+        return json.loads(path.read_text())
+    result = compute()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(result, indent=1, default=float))
+    tmp.replace(path)
+    return result
+
+
 def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> None:
     """Further measures of protocol section 4 for every trained setting (and its matched nulls) at the last
     common checkpoint. Settings trained on projected tokens (phase 2f) and the ReLU+L1 calibration are skipped."""
@@ -517,9 +536,9 @@ def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> Non
                     result["pairs"].append({"run_a": a, "run_b": b,
                                             **joint_seed_overlap(saes[a], saes[b], S_THRESHOLD)})
             for r in order:
-                result["dictionaries"].append(further_dictionary(r, "trained", saes[r], ctx, keep, probes, targets,
-                                                                 device))
-                d = result["dictionaries"][-1]
+                d = cached_dictionary(out / "dictionaries" / name / f"{r}.json", force, lambda: further_dictionary(
+                    r, "trained", saes[r], ctx, keep, probes, targets, device))
+                result["dictionaries"].append(d)
                 log(f"further {name} {r}: recovered share {d['mean_recovered_share']:.3f}")
             target_file.write_text(json.dumps(result, indent=1, default=float))
         # The matched nulls of this (d_sae, k), once per pair: the same measures under the same rules.
@@ -538,8 +557,10 @@ def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> Non
         for n, enc in nulls.items():
             # One line per null so that a stalled run shows which dictionary it stopped in.
             log(f"further nulls d{key[0]} k{key[1]}: starting {n}")
-            null_result["dictionaries"].append(further_dictionary(
-                n, "random_sae" if n.startswith("random") else n, enc, ctx, keep, probes, targets, device))
+            kind = "random_sae" if n.startswith("random") else n
+            null_result["dictionaries"].append(cached_dictionary(
+                out / "dictionaries" / null_file.stem / f"{n}.json", force,
+                lambda: further_dictionary(n, kind, enc, ctx, keep, probes, targets, device)))
         null_file.write_text(json.dumps(null_result, indent=1, default=float))
         done_nulls.add(key)
         log(f"further nulls d{key[0]} k{key[1]}: recovered share "
