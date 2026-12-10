@@ -4,6 +4,10 @@ section 6). The run unpacks the code from ``medinterp-src``, finds the inputs it
 Every run is private; ``--account`` picks the project account that owns it (default: the first configured
 account, see ``kaggle_sync.project_accounts``).
 
+``--secret NAME`` passes the Kaggle Secret NAME to the script as an environment variable of the same name (attach
+the secret to the run in Kaggle's editor after its first push; the value is never printed). ``--pip SPEC`` installs a
+package the Kaggle image lacks before the script starts (pin the version, e.g. ``redivis==0.22.3``).
+
 Placeholders in the script arguments: ``{working}`` = /kaggle/working, ``{find:NAME}`` = the directory
 under /kaggle/input that contains a file or folder NAME.
 
@@ -30,6 +34,8 @@ from pathlib import Path
 
 SCRIPT = {script!r}
 ARGS = {args!r}
+SECRETS = {secrets!r}
+PIP = {pip!r}
 INPUT, WORKING, CODE = Path("/kaggle/input"), Path("/kaggle/working"), Path("/tmp/medinterp")
 
 
@@ -49,9 +55,19 @@ else:  # Kaggle may have unpacked the archive itself
     CODE = Path(find("pyproject.toml"))
 args = [a.replace("{{working}}", str(WORKING)) for a in ARGS]
 args = [re.sub(r"\\{{find:([^}}]+)\\}}", lambda m: find(m.group(1)), a) for a in args]
+env = {{**os.environ, "MEDINTERP_DATA": str(WORKING)}}
+if PIP:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *PIP])
+if SECRETS:
+    from kaggle_secrets import UserSecretsClient
+    client = UserSecretsClient()
+    for name in SECRETS:
+        try:
+            env[name] = client.get_secret(name)
+        except Exception:
+            sys.exit(f"Kaggle Secret {{name}} is not attached to this run")
 t0 = time.time()
-code = subprocess.call([sys.executable, str(CODE / SCRIPT), *args],
-                       env={{**os.environ, "MEDINTERP_DATA": str(WORKING)}})
+code = subprocess.call([sys.executable, str(CODE / SCRIPT), *args], env=env)
 print(f"elapsed {{(time.time() - t0) / 3600:.3f}} h, exit {{code}}", flush=True)
 sys.exit(code)
 '''
@@ -67,12 +83,14 @@ def main() -> None:
     ap.add_argument("--kernel-source", action="append", default=[], help="earlier run (slug, same account) whose output is an input")
     accounts = project_accounts()
     ap.add_argument("--account", choices=accounts, default=accounts[0])
+    ap.add_argument("--secret", action="append", default=[], help="Kaggle Secret passed to the script's environment")
+    ap.add_argument("--pip", action="append", default=[], help="package to pip-install before the script (pinned)")
     ap.add_argument("--no-push", action="store_true", help="only write the folder")
     a = ap.parse_args()
 
     folder = REPO / "kaggle_runs" / a.slug
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "run.py").write_text(RUN_PY.format(script=a.script, args=a.args.split()))
+    (folder / "run.py").write_text(RUN_PY.format(script=a.script, args=a.args.split(), secrets=a.secret, pip=a.pip))
     meta = {"id": f"{a.account}/{a.slug}", "title": a.slug, "code_file": "run.py", "language": "python",
             "kernel_type": "script", "is_private": "true", "enable_gpu": "true" if a.gpu else "false",
             "enable_internet": "true",

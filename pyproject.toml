@@ -19,7 +19,7 @@ dev = ["pytest>=8"]
 stats = ["statsmodels>=0.14"]
 # WP2a harvest: decoding DICOM (with JPEG transfer syntaxes), the image table, UMedPT through torchvision. Install
 # torchvision matching the installed torch (build spec section 2), never letting pip replace torch.
-harvest = ["torchvision", "pydicom>=3", "pylibjpeg", "pylibjpeg-libjpeg", "pyarrow"]
+harvest = ["torchvision", "pydicom>=3", "pylibjpeg", "pylibjpeg-libjpeg", "pyarrow", "redivis"]
 
 [build-system]
 requires = ["hatchling"]

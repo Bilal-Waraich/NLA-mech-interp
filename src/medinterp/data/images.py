@@ -11,7 +11,8 @@ Two preprocessings (build spec WP2a items 4-6):
 ``clean``   DICOM ``pixel_array``, then the VOI LUT (else the window tags, else unchanged), MONOCHROME1
             inverted; every image min-max scaled to [0, 1] in float; then the common view (centred square crop
             or squash, ``boxes.py``) resized to ``size`` with bicubic antialiasing and clamped to [0, 1]; grey
-            replicated to three channels. No mean / std normalisation (UMedPT expects [0, 1]).
+            replicated to three channels. No mean / std normalisation (UMedPT expects [0, 1]). PNG / JPEG are read
+            as 8-bit grey, 16-bit grey PNGs at full depth.
 
 A file that cannot be read raises ``ImageReadError`` with its id: the harvest never skips an image silently.
 """
@@ -115,7 +116,11 @@ def decode_clean(path: Path, image_id: str = "") -> np.ndarray:
                 arr = arr.max() - arr
         else:
             with Image.open(path) as img:
-                arr = np.asarray(img.convert("L"), dtype=np.float64)
+                # 16-bit grey PNGs are read at full depth: convert("L") would clip them at 255 instead of scaling.
+                if img.mode.startswith("I"):
+                    arr = np.asarray(img, dtype=np.float64)
+                else:
+                    arr = np.asarray(img.convert("L"), dtype=np.float64)
     except Exception as exc:  # noqa: BLE001
         raise ImageReadError(f"cannot decode {image_id or path}: {exc}") from exc
     if arr.ndim != 2:

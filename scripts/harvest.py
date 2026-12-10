@@ -6,6 +6,12 @@ activations. ``--encoder umedpt_random`` uses randomly initialised weights from 
 ``--mlp-ids`` records the stage-4 MLP hidden activations of the listed images (WP11 option; the main harvest leaves
 it out). Resumable; stops inside ``--time-budget-hours`` with ``STATE.json`` ``{"finished": false}`` and exit 0.
 
+``--source chexpert=redivis`` reads CheXpert at full resolution from CheXpert Plus through the Redivis API
+(``medinterp.data.redivis_source``; needs ``REDIVIS_API_TOKEN``, ``--preprocess clean`` only). Files are prefetched into
+``--scratch`` (never the output folder) and deleted once decoded. Images that are not on Redivis stop the run unless
+``--chexpert-fallback`` names the downsampled Kaggle copy for them; which images came from where is written to
+``<out>/chexpert/sources.json``.
+
 Run (tap check):  python scripts/harvest.py --encoder umedpt --weights <encoder.safetensors> --preprocess thesis \
                     --ids-dir .../harvest_ids --label-dir .../labels --source rsna=<root> --datasets rsna \
                     --limit 100 --no-native --stage3-tokens 0 --out /kaggle/working/tap
@@ -29,6 +35,8 @@ import torch
 
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids, source_path
 from medinterp.data.images import CLEAN_SIZE, VIEWS, clean_input, thesis_input
+from medinterp.data.redivis_source import (PrefetchedFiles, chexpert_key, list_png_files, open_png_table,
+                                           redivis_fetcher)
 from medinterp.encoders.umedpt import UMedPTTap, build_swin, load_squeezer
 from medinterp.harvest import HarvestSpec, harvest_dataset
 from medinterp.runinfo import sha256_file, write_config
@@ -68,6 +76,11 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--time-budget-hours", type=float, default=10.0)
+    ap.add_argument("--chexpert-fallback", type=Path,
+                    help="root of the downsampled CheXpert copy, used only for images missing on Redivis")
+    ap.add_argument("--scratch", type=Path, default=Path("/tmp/medinterp_redivis"),
+                    help="where Redivis files wait to be decoded; must not be inside --out")
+    ap.add_argument("--fetch-workers", type=int, default=8)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -96,7 +109,12 @@ def main() -> None:
     sources = {}
     for value in args.source:
         dataset, _, root = value.partition("=")
-        sources[dataset] = Path(root)
+        sources[dataset] = root if root == "redivis" else Path(root)
+    if "redivis" in (str(v) for v in sources.values()):
+        if args.preprocess != "clean":
+            sys.exit("Redivis is the clean harvest's CheXpert source; the tap check uses the Kaggle copy")
+        if args.scratch.resolve().is_relative_to(args.out.resolve()):
+            sys.exit("--scratch must lie outside --out: CheXpert Plus files must not end up in the run's output")
     manifests = manifests_from_ids(read_harvest_ids(args.ids_dir), args.label_dir)
     stage3_ids, mlp_ids = read_id_list(args.stage3_native_ids), read_id_list(args.mlp_ids)
 
@@ -121,15 +139,41 @@ def main() -> None:
             mlp_rows={int(r) for r in rows if id_of[r] in mlp_ids},
         )
         root = sources[dataset]
+        prefetch, names = None, None
+        if root == "redivis":
+            table = open_png_table()
+            files = list_png_files(table)
+            names = [files.get(chexpert_key(p)) for p in manifest["path"].iloc[:n]]
+            missing = [manifest["path"].iloc[r] for r in range(n) if names[r] is None]
+            if missing and args.chexpert_fallback is None:
+                sys.exit(f"{len(missing)} CheXpert images are not on Redivis (first: {missing[0]}); "
+                         "pass --chexpert-fallback <downsampled copy> to read them from there")
+            (args.out / dataset).mkdir(parents=True, exist_ok=True)
+            (args.out / dataset / "sources.json").write_text(json.dumps(
+                {"redivis": n - len(missing), "fallback_root": str(args.chexpert_fallback), "fallback": missing},
+                indent=1))
+            prefetch = PrefetchedFiles(names, redivis_fetcher(table), args.scratch, args.fetch_workers)
+            root = args.chexpert_fallback
 
-        def load(row: int, dataset=dataset, root=root, manifest=manifest) -> torch.Tensor:
-            path = source_path(dataset, manifest.iloc[row], root)
+        def load(row: int, dataset=dataset, root=root, manifest=manifest, prefetch=prefetch, names=names
+                 ) -> torch.Tensor:
             image_id = f"{dataset}/{row}"
+            if prefetch is not None and names[row] is not None:
+                path = prefetch.get(row)
+                try:
+                    return clean_input(path, args.view, args.size, image_id)
+                finally:
+                    prefetch.release(row)
+            path = source_path(dataset, manifest.iloc[row], root)
             if args.preprocess == "thesis":
                 return thesis_input(path, THESIS_EPSILON.get(dataset, 0.0), image_id)
             return clean_input(path, args.view, args.size, image_id)
 
-        done = harvest_dataset(tap, squeezer, rows, load, args.out / dataset, spec, args.device, deadline)
+        try:
+            done = harvest_dataset(tap, squeezer, rows, load, args.out / dataset, spec, args.device, deadline)
+        finally:
+            if prefetch is not None:
+                prefetch.close()
         finished &= done
         if not done:
             break

@@ -84,7 +84,7 @@ def push(name: str, account: str, message: str) -> None:
             folder.mkdir()
             build_src(folder)
         else:
-            folder = UPLOAD / slug          # prepared once (hard links to the local files)
+            folder = UPLOAD / slug          # prepared by hand (copies or hard links of the local files)
             if not folder.exists():
                 sys.exit(f"{folder} missing")
         (folder / "dataset-metadata.json").write_text(json.dumps(
