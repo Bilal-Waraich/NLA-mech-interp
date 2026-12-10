@@ -14,9 +14,10 @@ train tokens, and the frozen-random-decoder run of phase 1n where it exists).
 ``--phase0`` adds the Stage 0.6 seeds 0-2 (fitted on all images) as setting ``phase0_alldata_d4096_k48``.
 ``--further`` adds the further measures of protocol section 4 (2026-11-25) at each setting's last checkpoint:
 joint seed overlap and PW-MCC per seed pair; per dictionary (trained runs and the matched-sparsity nulls)
-performance recovery, absorption on the CheXpert hierarchy and targeted ablation of confounders
-(``<out>/further/``; each dictionary is also saved on its own under ``<out>/further/dictionaries/`` as
-soon as it is done, so a cut-off run can be resumed from there). On the development data, latents and probes are selected on train (C tuned on val)
+performance recovery, absorption on the CheXpert hierarchy and targeted ablation of confounders by attribution
+through the frozen recovery probes, as SAEBench's TPP (``<out>/further/``; each dictionary is also saved on its own under ``<out>/further/dictionaries/`` as
+soon as it is done, so a cut-off run can be resumed from there; ``--refresh-ablation`` adds the attribution
+ablation to dictionaries saved before it existed, without recomputing their other measures). On the development data, latents and probes are selected on train (C tuned on val)
 and measured on val, because the test split is not read here. P1.1 for the phase 3 architectures at
 their measured L0 goes to ``p11_architectures.csv``.
 ``--probes`` additionally runs ``stage0_metrics.py --protocol v1`` on the final checkpoints of the listed
@@ -54,9 +55,9 @@ from medinterp.data.manifests import DEFAULT_LABEL_DIR
 from medinterp.dictionaries.baselines import covariance_directions, random_sae, signed_basis, signed_pca
 from medinterp.dictionaries.sae import TopKSAE
 from medinterp.eval.stability import TokenMoments, cosine_matrix, one_to_one
-from medinterp.eval.further_measures import (RecoveryProbes, absorption, decode_pooled, image_features,
-                                             joint_seed_overlap, pooled_activations, secondary_targets,
-                                             targeted_ablation)
+from medinterp.eval.further_measures import (RecoveryProbes, absorption, attribution_ablation, decode_pooled,
+                                             decoder_rows, image_features, joint_seed_overlap, pooled_activations,
+                                             secondary_targets)
 from medinterp.eval.stats import complete_separation
 from medinterp.eval.subspace import (effective_rank, explained_variance_in, matched_subset, overlap_of,
                                      project_out, right_singular_basis, whitening_map,
@@ -465,8 +466,29 @@ def copy_saved_results(sources: list[Path], out: Path) -> int:
     return copied
 
 
-def further_dictionary(name: str, kind: str, enc, ctx, keep, probes: RecoveryProbes, targets, device: str) -> dict:
-    """Performance recovery, absorption and targeted ablation of one dictionary (protocol section 4)."""
+ABLATION_KEY = "ablation_attribution"
+
+
+def ablation_dictionary(enc, feats, pooled, probes: RecoveryProbes, targets) -> list[dict]:
+    """Targeted ablation of one dictionary in its attribution form (protocol section 4, change log 2026-12-10)."""
+    comparisons = tuple(t for t in targets if t.startswith("opacity_"))
+
+    def decode(codes: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            return enc.decode(torch.from_numpy(codes)).float().numpy()
+
+    d_sae = next(iter(feats.mean_codes.values())).shape[1]
+    return attribution_ablation(pooled, feats.mean_codes, decoder_rows(decode, d_sae), probes, CONFOUNDERS,
+                                comparisons, ABLATION_NS, "train")
+
+
+def further_dictionary(name: str, kind: str, enc, ctx, keep, probes: RecoveryProbes, targets, device: str,
+                       pooled: dict) -> dict:
+    """Performance recovery, absorption and targeted ablation of one dictionary (protocol section 4).
+
+    The ablation is the attribution form (``ABLATION_KEY``); the L1-probe form of 2026-11-25 is no longer
+    computed (protocol change log 2026-12-10), and files saved before then keep it under ``"ablation"``.
+    """
     feats = image_features(ctx.acts, enc, keep, device)
     recovery = probes.score(decode_pooled(enc, feats.mean_codes), N_BOOT, CONFIDENCE, SEED)
     codes = {d: c.astype(np.float32) for d, c in feats.max_codes.items()}
@@ -478,23 +500,31 @@ def further_dictionary(name: str, kind: str, enc, ctx, keep, probes: RecoveryPro
         if len(labels) == 5:
             m = ctx.masks["chexpert"]
             out["absorption"] = absorption(codes["chexpert"], labels, m["train"], m[EVAL_SPLIT])
-    comparisons = tuple(t for t in targets if t.startswith("opacity_"))
-    out["ablation"] = targeted_ablation(codes, targets, ctx.masks, CONFOUNDERS, comparisons, ABLATION_NS,
-                                        "train", "val", EVAL_SPLIT)
+    out[ABLATION_KEY] = ablation_dictionary(enc, feats, pooled, probes, targets)
     return out
 
 
-def cached_dictionary(path: Path, force: bool, compute) -> dict:
+def ablation_update(enc, ctx, keep, probes: RecoveryProbes, targets, device: str, pooled: dict):
+    """Callable that computes only the attribution ablation, for dictionaries saved before it existed."""
+    return lambda: ablation_dictionary(enc, image_features(ctx.acts, enc, keep, device), pooled, probes, targets)
+
+
+def cached_dictionary(path: Path, force: bool, compute, update=None) -> dict:
     """The further measures of one dictionary, read from ``path`` if an earlier run saved them, else computed by
-    ``compute()`` and saved.
+    ``compute()`` and saved. If a saved file lacks ``ABLATION_KEY`` and ``update`` is given, only
+    ``update()`` is computed and added to it (files saved before the attribution ablation existed).
 
     One file per dictionary, so that a run cut off by Kaggle's 12 h limit keeps every dictionary it finished. The
     file is written under a temporary name and then renamed, so a cut-off write leaves no partial result.
     ``force`` recomputes.
     """
     if path.exists() and not force:
-        return json.loads(path.read_text())
-    result = compute()
+        result = json.loads(path.read_text())
+        if update is None or ABLATION_KEY in result:
+            return result
+        result[ABLATION_KEY] = update()
+    else:
+        result = compute()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(result, indent=1, default=float))
@@ -502,9 +532,11 @@ def cached_dictionary(path: Path, force: bool, compute) -> dict:
     return result
 
 
-def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> None:
+def run_further(settings: dict, ctx, device: str, out: Path, force: bool, refresh_ablation: bool = False) -> None:
     """Further measures of protocol section 4 for every trained setting (and its matched nulls) at the last
-    common checkpoint. Settings trained on projected tokens (phase 2f) and the ReLU+L1 calibration are skipped."""
+    common checkpoint. Settings trained on projected tokens (phase 2f) and the ReLU+L1 calibration are skipped.
+    ``refresh_ablation`` revisits finished settings and nulls and adds the attribution ablation to every saved
+    dictionary that lacks it, without recomputing its other measures."""
     out.mkdir(parents=True, exist_ok=True)
     chosen = {n: v for n, v in settings.items() if v["meta"]["kind"] == "trained" and n != PHASE0
               and v["meta"].get("projection", "none") == "none" and v["meta"]["phase"] != "3c"}
@@ -514,8 +546,8 @@ def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> Non
     targets = secondary_targets(ctx.manifests, ctx.opacity)
     log(f"further: {len(targets)} targets; fitting recovery probes on pooled originals")
     recovery_targets = {t: v for t, v in targets.items() if not t.startswith(RECOVERY_EXCLUDED_PREFIXES)}
-    probes = RecoveryProbes(pooled_activations(ctx.acts, keep), recovery_targets, ctx.masks, ctx.groups,
-                            "train", "val", EVAL_SPLIT)
+    pooled = pooled_activations(ctx.acts, keep)
+    probes = RecoveryProbes(pooled, recovery_targets, ctx.masks, ctx.groups, "train", "val", EVAL_SPLIT)
     pd.DataFrame([{"target": t, "auroc_orig": a} for t, a in probes.orig_auc.items()]).to_csv(
         out / "recovery_probes.csv", index=False)
     pca_sample = None
@@ -524,7 +556,7 @@ def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> Non
         target_file = out / f"{name}.json"
         # A saved setting file does not skip its nulls: a run cut off between the two (Kaggle's 12 h limit) must
         # be able to resume with only the nulls left to compute.
-        if force or not target_file.exists():
+        if force or refresh_ablation or not target_file.exists():
             runs = info["runs"]
             step = max(set.intersection(*(set(r["steps"]) for r in runs.values())))
             order = sorted(runs, key=lambda r: (runs[r]["init_seed"], runs[r]["data_seed"]))
@@ -537,14 +569,15 @@ def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> Non
                                             **joint_seed_overlap(saes[a], saes[b], S_THRESHOLD)})
             for r in order:
                 d = cached_dictionary(out / "dictionaries" / name / f"{r}.json", force, lambda: further_dictionary(
-                    r, "trained", saes[r], ctx, keep, probes, targets, device))
+                    r, "trained", saes[r], ctx, keep, probes, targets, device, pooled),
+                    ablation_update(saes[r], ctx, keep, probes, targets, device, pooled))
                 result["dictionaries"].append(d)
                 log(f"further {name} {r}: recovered share {d['mean_recovered_share']:.3f}")
             target_file.write_text(json.dumps(result, indent=1, default=float))
         # The matched nulls of this (d_sae, k), once per pair: the same measures under the same rules.
         key = (info["meta"]["d_sae"], info["meta"]["k"])
         null_file = out / f"nulls_d{key[0]}_k{key[1]}.json"
-        if key in done_nulls or (null_file.exists() and not force):
+        if key in done_nulls or (null_file.exists() and not force and not refresh_ablation):
             continue
         if pca_sample is None:
             log("further nulls: sampling train tokens for signed PCA")
@@ -560,7 +593,8 @@ def run_further(settings: dict, ctx, device: str, out: Path, force: bool) -> Non
             kind = "random_sae" if n.startswith("random") else n
             null_result["dictionaries"].append(cached_dictionary(
                 out / "dictionaries" / null_file.stem / f"{n}.json", force,
-                lambda: further_dictionary(n, kind, enc, ctx, keep, probes, targets, device)))
+                lambda: further_dictionary(n, kind, enc, ctx, keep, probes, targets, device, pooled),
+                ablation_update(enc, ctx, keep, probes, targets, device, pooled)))
         null_file.write_text(json.dumps(null_result, indent=1, default=float))
         done_nulls.add(key)
         log(f"further nulls d{key[0]} k{key[1]}: recovered share "
@@ -712,6 +746,8 @@ def main() -> None:
                     help="also run the subspace robustness checks of protocol section 5 (2026-11-24)")
     ap.add_argument("--further", action="store_true",
                     help="also run the further measures of protocol section 4 (2026-11-25) on the finished settings")
+    ap.add_argument("--refresh-ablation", action="store_true",
+                    help="with --further: add the attribution ablation (change log 2026-12-10) to saved dictionaries")
     ap.add_argument("--skip-sweep-metrics", action="store_true",
                     help="skip the per-setting sweep metrics and their aggregation (with --per-latent or --probes)")
     ap.add_argument("--force", action="store_true")
@@ -806,7 +842,7 @@ def main() -> None:
             tok, cv = need_tokens()
             run_subspace_robust(settings, tok, cv, device, args.out / "subspace_robust", args.force)
         if args.further:
-            run_further(settings, ctx, device, args.out / "further", args.force)
+            run_further(settings, ctx, device, args.out / "further", args.force, args.refresh_ablation)
         if args.probes is not None:
             run_probes(settings, args.probes or list(settings), args)
         log(f"wrote {args.out}")
@@ -838,7 +874,7 @@ def main() -> None:
         tok, cv = need_tokens()
         run_subspace(settings, tok, cv, device, args.out / "subspace", args.force)
     if args.further and settings:
-        run_further(settings, ctx, device, args.out / "further", args.force)
+        run_further(settings, ctx, device, args.out / "further", args.force, args.refresh_ablation)
     if args.probes is not None:
         run_probes(settings, args.probes or list(settings), args)
     log(f"wrote {args.out}")

@@ -7,9 +7,9 @@ import pytest
 import torch
 
 from medinterp.dictionaries.sae import TopKSAE
-from medinterp.eval.further_measures import (RecoveryProbes, absorption, decode_pooled, image_features,
-                                             joint_seed_overlap, pooled_activations, pw_mcc, secondary_targets,
-                                             targeted_ablation)
+from medinterp.eval.further_measures import (RecoveryProbes, absorption, attribution_ablation, decode_pooled,
+                                             decoder_rows, image_features, joint_seed_overlap, pooled_activations,
+                                             pw_mcc, secondary_targets, targeted_ablation)
 
 
 def _sae(seed: int, d_model: int = 8, d_sae: int = 16, k: int = 3) -> TopKSAE:
@@ -184,3 +184,50 @@ def test_copy_saved_results_keeps_results_and_never_overwrites(tmp_path):
     assert not (out / "config.json").exists() and not (out / "run.log").exists()
     with pytest.raises(SystemExit):
         se.copy_saved_results([tmp_path / "missing"], out)
+
+
+
+def test_decoder_rows_of_an_affine_decoder_are_its_weight_rows():
+    rng = np.random.default_rng(0)
+    W, b = rng.normal(size=(10, 4)), rng.normal(size=4)
+    rows = decoder_rows(lambda z: z @ W + b, 10, chunk=3)
+    assert np.allclose(rows, W)
+
+
+def _attribution_problem(seed: int = 0, n: int = 800):
+    """Pooled activations = codes @ W + noise; latent 0 carries the confounder, latent 5 the opacity label."""
+    rng = np.random.default_rng(seed)
+    W = np.linalg.qr(rng.normal(size=(12, 12)))[0][:10]          # orthonormal decoder rows, 10 latents
+    codes = rng.random((n, 10)).astype(np.float32)
+    conf = (codes[:, 0] > 0.5).astype(float)
+    other = (codes[:, 5] > 0.5).astype(float)
+    pooled = (codes @ W + 0.01 * rng.normal(size=(n, 12))).astype(np.float32)
+    splits, groups = {"a": _split_masks(n, rng)}, {"a": np.arange(n)}
+    probes = RecoveryProbes({"a": pooled}, {"sex": {"a": conf}, "opacity_a": {"a": other}}, splits, groups)
+    return {"a": pooled}, {"a": codes}, W, probes
+
+
+def test_attribution_ablation_removes_the_confounder_latent_selectively():
+    pooled, codes, W, probes = _attribution_problem()
+    rows = attribution_ablation(pooled, codes, W, probes, ("sex",), ("opacity_a",), (1,))
+    assert rows[0]["n_ablated"] == 1
+    assert rows[0]["drop"] > 0.3 and rows[0]["selectivity"] > 0.3
+    assert abs(rows[0]["drop_opacity_a"]) < 0.05
+
+
+def test_attribution_ablation_with_n_zero_changes_nothing_and_skips_missing_probes():
+    pooled, codes, W, probes = _attribution_problem()
+    rows = attribution_ablation(pooled, codes, W, probes, ("sex", "view"), ("opacity_a",), (0,))
+    assert [r["confounder"] for r in rows] == ["sex"]
+    assert rows[0]["drop"] == pytest.approx(0.0) and rows[0]["mean_drop_others"] == pytest.approx(0.0)
+
+
+def test_attribution_ablation_keeps_the_error_term():
+    # Removing a latent's contribution from the original equals zeroing it in the code and adding back the error.
+    pooled, codes, W, _ = _attribution_problem()
+    x, z = pooled["a"].astype(np.float64), codes["a"].astype(np.float64)
+    error = x - z @ W
+    zeroed = z.copy()
+    zeroed[:, [0, 3]] = 0
+    assert np.allclose(x - z[:, [0, 3]] @ W[[0, 3]], zeroed @ W + error)
+

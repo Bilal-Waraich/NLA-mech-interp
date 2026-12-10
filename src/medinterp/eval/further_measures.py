@@ -9,7 +9,10 @@
   RecoveryProbes        performance recovery: probes fitted once on pooled original activations, then
                         applied to pooled reconstructions
   absorption            absorption rate of the parent latent on the CheXpert opacity hierarchy
-  targeted_ablation     zeroing the n latents an L1 probe weights most for a confounder (after SAEBench TPP)
+  attribution_ablation  targeted ablation of confounders as in SAEBench's TPP: the n latents with the largest
+                        attribution to a frozen performance-recovery probe are removed from the pooled activation
+  targeted_ablation     the earlier form (until 2026-12-10): the n latents an L1 probe on image codes weights most;
+                        kept for reading saved results, no longer run by ``sweep_eval.py``
 
 Every function takes the split names it selects on and evaluates on, so the development data (WP1: select on
 train, evaluate on val; the test split is not read) and the clean harvest (protocol: val and test) use the
@@ -344,3 +347,73 @@ def targeted_ablation(codes: dict[str, np.ndarray], targets: dict[str, dict[str,
                          "selectivity": drops[conf] - float(np.mean(others)) if others else np.nan,
                          **{f"drop_{t}": v for t, v in drops.items() if t != conf}})
     return rows
+
+
+def decoder_rows(decode, d_sae: int, chunk: int = 4096) -> np.ndarray:
+    """``[d_sae, d_model]`` contribution of one unit of each latent: ``decode(e_j) - decode(0)``.
+
+    Exact for every dictionary here because all decoders are affine (trained SAEs, signed PCA, signed basis), so
+    the nulls need no ``W_dec`` attribute. ``decode`` maps ``float32 [n, d_sae]`` to ``[n, d_model]``.
+    Complexity: d_sae decodes in chunks.
+    """
+    zero = np.asarray(decode(np.zeros((1, d_sae), dtype=np.float32)), dtype=np.float64)
+    rows = []
+    for start in range(0, d_sae, chunk):
+        eye = np.zeros((min(chunk, d_sae - start), d_sae), dtype=np.float32)
+        eye[np.arange(eye.shape[0]), start + np.arange(eye.shape[0])] = 1.0
+        rows.append(np.asarray(decode(eye), dtype=np.float64) - zero)
+    return np.concatenate(rows)
+
+
+def probe_direction(clf) -> np.ndarray:
+    """Weight vector of a ``StandardScaler -> LogisticRegression`` pipeline in the unscaled input space."""
+    return clf[-1].coef_.ravel() / clf[0].scale_
+
+
+def attribution_ablation(pooled: dict[str, np.ndarray], mean_codes: dict[str, np.ndarray], rows: np.ndarray,
+                         probes: RecoveryProbes, confounders: tuple[str, ...], comparisons: tuple[str, ...],
+                         ns: tuple[int, ...], select_split: str = "train") -> list[dict]:
+    """Targeted ablation of confounders as in SAEBench's TPP (protocol section 4, change log 2026-12-10).
+
+    ``pooled`` are the mean-pooled original activations and ``mean_codes`` the mean-pooled codes of the same
+    images; ``rows`` comes from ``decoder_rows``; the probes are the frozen performance-recovery probes, fitted on
+    pooled original activations, so no probe is fitted here.
+
+    Attribution of latent j to confounder c (SAEBench ``scr_and_tpp/main.py``, read 2026-12-10): the difference of
+    j's mean pooled code between c-positive and c-negative ``select_split`` images, clamped at 0, times the dot
+    product of j's decoder row with c's probe direction. The n latents with the largest positive attribution
+    (fewer if fewer are positive) are removed: their decoder contribution is subtracted from the pooled original
+    activation, which equals zeroing them in the code while keeping the dictionary's error term. Every probe is
+    re-scored on the probes' evaluation split; reported per confounder and n: the confounder probe's AUROC drop,
+    the mean drop of the other probes, and their difference (selectivity). Targets without a frozen probe are
+    skipped. Complexity: O(d_sae * d_model) per confounder plus one decision function per probe and n.
+    """
+    names = [t for t in (*confounders, *comparisons) if t in probes.models]
+    split = probes.eval_split
+    evals = {}
+    for t in names:
+        X, y = _stack(pooled, probes.targets[t], probes.splits, split)
+        evals[t] = (X, y, float(roc_auc_score(y, probes.models[t].decision_function(X))))
+    codes_eval = {t: _stack(mean_codes, probes.targets[t], probes.splits, split)[0] for t in names}
+    out = []
+    for conf in confounders:
+        if conf not in probes.models:
+            continue
+        Xs, ys = _stack(mean_codes, probes.targets[conf], probes.splits, select_split)
+        diff = np.clip(Xs[ys].mean(axis=0) - Xs[~ys].mean(axis=0), 0.0, None)
+        effect = diff * (rows @ probe_direction(probes.models[conf]))
+        positive = np.flatnonzero(effect > 0)
+        order = positive[np.argsort(-effect[positive], kind="stable")]
+        for n in ns:
+            cols = order[:n]
+            drops = {}
+            for t, (X, y, base) in evals.items():
+                ablated = X - codes_eval[t][:, cols].astype(np.float64) @ rows[cols]
+                drops[t] = base - float(roc_auc_score(y, probes.models[t].decision_function(ablated)))
+            others = [v for t, v in drops.items() if t != conf]
+            out.append({"confounder": conf, "n": n, "n_ablated": int(cols.size),
+                        "n_positive_attribution": int(positive.size), "auroc_before": evals[conf][2],
+                        "drop": drops[conf], "mean_drop_others": float(np.mean(others)) if others else np.nan,
+                        "selectivity": drops[conf] - float(np.mean(others)) if others else np.nan,
+                        **{f"drop_{t}": v for t, v in drops.items() if t != conf}})
+    return out
