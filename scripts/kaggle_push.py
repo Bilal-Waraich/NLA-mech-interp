@@ -81,6 +81,8 @@ def main() -> None:
     ap.add_argument("--gpu", action="store_true", help="T4 x2; default is a CPU run")
     ap.add_argument("--dataset", action="append", default=[], help="extra private dataset slug of the same account")
     ap.add_argument("--kernel-source", action="append", default=[], help="earlier run (slug, same account) whose output is an input")
+    ap.add_argument("--public-dataset", action="append", default=[], help="public dataset <owner>/<slug> (image sources)")
+    ap.add_argument("--competition", action="append", default=[], help="competition slug whose data is an input")
     accounts = project_accounts()
     ap.add_argument("--account", choices=accounts, default=accounts[0])
     ap.add_argument("--secret", action="append", default=[], help="Kaggle Secret passed to the script's environment")
@@ -94,8 +96,9 @@ def main() -> None:
     meta = {"id": f"{a.account}/{a.slug}", "title": a.slug, "code_file": "run.py", "language": "python",
             "kernel_type": "script", "is_private": "true", "enable_gpu": "true" if a.gpu else "false",
             "enable_internet": "true",
-            "dataset_sources": [f"{a.account}/medinterp-src", *(f"{a.account}/{d}" for d in a.dataset)],
-            "competition_sources": [], "kernel_sources": [f"{a.account}/{k}" for k in a.kernel_source], "model_sources": []}
+            "dataset_sources": [f"{a.account}/medinterp-src", *(f"{a.account}/{d}" for d in a.dataset),
+                                *a.public_dataset],
+            "competition_sources": a.competition, "kernel_sources": [f"{a.account}/{k}" for k in a.kernel_source], "model_sources": []}
     (folder / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
     if a.no_push:
         print(f"wrote {folder}")
@@ -103,7 +106,12 @@ def main() -> None:
     cmd = [str(KAGGLE), "kernels", "push", "-p", str(folder)]
     if a.gpu:
         cmd += ["--accelerator", "NvidiaTeslaT4"]
-    subprocess.run(cmd, check=True, env=kaggle_env(a.account))
+    res = subprocess.run(cmd, env=kaggle_env(a.account), capture_output=True, text=True)
+    print(res.stdout + res.stderr, end="", flush=True)
+    # The Kaggle tool exits with 0 on refused pushes (e.g. "Maximum batch CPU session count of 5 reached"), so the
+    # message is checked as well; a refused run must not enter the run index.
+    if res.returncode != 0 or "error" in (res.stdout + res.stderr).lower():
+        sys.exit(f"push of {a.slug} failed")
     # Every pushed run gets its row in results/run_index.csv at once (status is filled on the next full refresh).
     subprocess.run([sys.executable, str(REPO / "scripts/run_index.py"), "--no-status"], check=False)
 
