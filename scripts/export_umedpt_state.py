@@ -13,8 +13,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import pickle
+import shutil
 import sys
 import types
+import urllib.request
+import zipfile
+from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
@@ -82,6 +86,61 @@ def export_squeezer(src: str, dst: str) -> None:
         sys.exit(f"squeezer norm is {squeezer.norm!r}, expected GroupNorm(1, C) (framing section 10)")
     print("squeezer:", {k: tuple(v.shape) for k, v in state.items()})
     save_file(state, dst)
+
+
+def _find_one(root: Path, name: str) -> Path:
+    hits = sorted(root.rglob(name))
+    if len(hits) != 1:
+        raise ValueError(f"expected one {name} in the release, found {len(hits)}")
+    return hits[0]
+
+
+def fetch_release(url: str, workdir: Path, encoder_sha256: str,
+                  squeezer_sha256: str | None = None) -> tuple[Path, Path | None]:
+    """Download the public UMedPT release zip, check its files and export them as safetensors.
+
+    Used inside Kaggle runs (build spec WP2a item 6), where the weights must not be uploaded as a dataset: the zip,
+    the unpacked release and the exports stay in ``workdir``, which the caller keeps outside the run's output.
+
+    Args:
+        url: the release zip (``https://...`` or ``file://...``).
+        workdir: scratch folder; created if needed.
+        encoder_sha256: SHA-256 that ``encoder.pt`` must have.
+        squeezer_sha256: if given, ``squeezer.pt`` is checked against it and exported too.
+
+    Returns:
+        Paths of the exported encoder and (or ``None``) squeezer safetensors.
+
+    Raises:
+        ValueError: a file's SHA-256 differs from the expected one, or the zip does not hold exactly one
+            ``encoder.pt`` (or ``squeezer.pt``).
+    """
+    workdir.mkdir(parents=True, exist_ok=True)
+    archive = workdir / "release.zip"
+    if not archive.exists():
+        # The release server answers 403 to urllib's default "Python-urllib" User-Agent (seen 2026-12-12).
+        request = urllib.request.Request(url, headers={"User-Agent": "medinterp-harvest"})
+        partial = archive.with_suffix(".part")
+        with urllib.request.urlopen(request) as response, open(partial, "wb") as out:
+            shutil.copyfileobj(response, out, 1 << 20)
+        partial.rename(archive)
+    unpacked = workdir / "release"
+    if not unpacked.exists():
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(unpacked)
+    encoder_pt = _find_one(unpacked, "encoder.pt")
+    if sha256(str(encoder_pt)) != encoder_sha256:
+        raise ValueError("encoder.pt SHA-256 differs from the expected release")
+    encoder_out = workdir / "encoder.safetensors"
+    export_encoder(str(encoder_pt), str(encoder_out))
+    squeezer_out = None
+    if squeezer_sha256 is not None:
+        squeezer_pt = _find_one(unpacked, "squeezer.pt")
+        if sha256(str(squeezer_pt)) != squeezer_sha256:
+            raise ValueError("squeezer.pt SHA-256 differs from the expected release")
+        squeezer_out = workdir / "squeezer.safetensors"
+        export_squeezer(str(squeezer_pt), str(squeezer_out))
+    return encoder_out, squeezer_out
 
 
 def main() -> None:

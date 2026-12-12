@@ -12,6 +12,9 @@ it out). Resumable; stops inside ``--time-budget-hours`` with ``STATE.json`` ``{
 ``--chexpert-fallback`` names the downsampled Kaggle copy for them; which images came from where is written to
 ``<out>/chexpert/sources.json``.
 
+``--release`` downloads the public UMedPT release into ``--weights-dir`` (outside the output), checks the SHA-256 of
+``encoder.pt`` and ``squeezer.pt`` and exports both; it replaces ``--weights`` and ``--squeezer`` in Kaggle runs.
+
 Run (tap check):  python scripts/harvest.py --encoder umedpt --weights <encoder.safetensors> --preprocess thesis \
                     --ids-dir .../harvest_ids --label-dir .../labels --source rsna=<root> --datasets rsna \
                     --limit 100 --no-native --stage3-tokens 0 --out /kaggle/working/tap
@@ -25,6 +28,7 @@ from pathlib import Path as _Path
 sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import argparse
+import importlib.metadata
 import json
 import time
 from pathlib import Path
@@ -41,10 +45,28 @@ from medinterp.encoders.umedpt import UMedPTTap, build_swin, load_squeezer
 from medinterp.harvest import HarvestSpec, harvest_dataset
 from medinterp.runinfo import sha256_file, write_config
 
+sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from export_umedpt_state import fetch_release  # noqa: E402  (sibling script: release download and export)
+
 REPO = Path(__file__).resolve().parents[1]
 # The thesis SIIM loader divided by (max - min + 1e-8); its RSNA loader did not, and its CheXpert and Shenzhen
 # loaders did no min-max at all (images.py docstring). Needed only for --preprocess thesis.
 THESIS_EPSILON = {"siim_covid": 1e-8}
+# The public UMedPT release and the SHA-256 of its files, as in the archived copy the thesis used (build spec
+# section 4). --release downloads it inside the run, since the weights are never uploaded as a dataset.
+RELEASE_URL = "https://data.rslide.org/encoder-1.0.4.pt.zip"
+RELEASE_ENCODER_SHA256 = "4e6635392fb34c1ac5b67dfc5f039e84797d63d45e9d553e2bd7ff2541e0d453"
+RELEASE_SQUEEZER_SHA256 = "cb610b0f074d99b086010875967325c2330851202c704cba92508a2ba88218bd"
+
+
+DICOM_DATASETS = {"rsna", "siim_covid"}
+
+
+def _version(distribution: str) -> str | None:
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def read_id_list(path: Path | None) -> set[str]:
@@ -59,6 +81,10 @@ def main() -> None:
     ap.add_argument("--encoder", choices=("umedpt", "umedpt_random"), default="umedpt")
     ap.add_argument("--weights", type=Path, help="exported encoder safetensors (umedpt)")
     ap.add_argument("--squeezer", type=Path, help="exported squeezer safetensors; adds squeezed.npy")
+    ap.add_argument("--release", action="store_true",
+                    help="download the public release, check it and export encoder and squeezer into --weights-dir")
+    ap.add_argument("--weights-dir", type=Path, default=Path("/tmp/medinterp_umedpt"),
+                    help="scratch folder of --release; must lie outside --out")
     ap.add_argument("--init-seed", type=int, default=0, help="umedpt_random only")
     ap.add_argument("--preprocess", choices=("clean", "thesis"), required=True)
     ap.add_argument("--view", choices=VIEWS, help="common view of the clean harvest (header pass decides)")
@@ -88,8 +114,15 @@ def main() -> None:
     deadline = start + args.time_budget_hours * 3600
     if args.preprocess == "clean" and args.view is None:
         sys.exit("--preprocess clean needs --view (crop or squash, from the header pass)")
+    if args.release:
+        if args.weights_dir.resolve().is_relative_to(args.out.resolve()):
+            sys.exit("--weights-dir must lie outside --out: UMedPT weights must not end up in the run's output")
+        if args.weights or args.squeezer:
+            sys.exit("--release replaces --weights and --squeezer")
+        args.weights, args.squeezer = fetch_release(RELEASE_URL, args.weights_dir, RELEASE_ENCODER_SHA256,
+                                                    RELEASE_SQUEEZER_SHA256)
     if args.encoder == "umedpt" and args.weights is None:
-        sys.exit("--encoder umedpt needs --weights")
+        sys.exit("--encoder umedpt needs --weights or --release")
     state_path = args.out / "STATE.json"
     if state_path.exists() and json.loads(state_path.read_text()).get("finished"):
         print(f"{args.out} is finished; nothing to do")
@@ -115,10 +148,16 @@ def main() -> None:
             sys.exit("Redivis is the clean harvest's CheXpert source; the tap check uses the Kaggle copy")
         if args.scratch.resolve().is_relative_to(args.out.resolve()):
             sys.exit("--scratch must lie outside --out: CheXpert Plus files must not end up in the run's output")
+    # RSNA's DICOMs need a JPEG decoder; without pylibjpeg pydicom falls back to another one whose output differs
+    # slightly, and the thesis harvest used pylibjpeg (tap check, 2026-12-12). DICOM datasets therefore require it.
+    decoders = {name: _version(name) for name in ("pydicom", "pylibjpeg", "pylibjpeg-libjpeg")}
+    if set(args.datasets) & DICOM_DATASETS and None in (decoders["pylibjpeg"], decoders["pylibjpeg-libjpeg"]):
+        sys.exit("DICOM datasets need pylibjpeg and pylibjpeg-libjpeg (push with --pip pylibjpeg --pip pylibjpeg-libjpeg)")
     manifests = manifests_from_ids(read_harvest_ids(args.ids_dir), args.label_dir)
     stage3_ids, mlp_ids = read_id_list(args.stage3_native_ids), read_id_list(args.mlp_ids)
 
     settings = {k: str(v) for k, v in vars(args).items()}
+    settings.update({f"version_{k}": str(v) for k, v in decoders.items()})
     if args.weights:
         settings["weights_sha256"] = sha256_file(args.weights)
     write_config(args.out, settings, REPO)

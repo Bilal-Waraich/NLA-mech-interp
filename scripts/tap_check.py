@@ -4,7 +4,7 @@ Reads ``<harvest>/<dataset>/tokens.npy`` and ``rows.npy`` and the archived token
 Passes when every image's mean per-token cosine and lowest token cosine reach the spec's bounds. Shenzhen is not
 checked: the thesis harvested it with random augmentation.
 
-Run:  python scripts/tap_check.py --harvest <out of harvest.py> --run-dir <archived xray_v2> --datasets chexpert rsna siim_covid
+Run:  python scripts/tap_check.py --harvest <out of harvest.py> --run-dir <archived xray_v2> --datasets chexpert rsna siim_covid [--out <folder>]
 """
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ def main() -> None:
     ap.add_argument("--harvest", type=Path, required=True)
     ap.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR)
     ap.add_argument("--datasets", nargs="+", default=["chexpert", "rsna", "siim_covid"])
+    ap.add_argument("--out", type=Path, help="folder of tap_check.json (default --harvest; on Kaggle the harvest of an "
+                    "earlier run is read-only)")
     args = ap.parse_args()
 
     archive = ArchivedActivations(args.run_dir, centred=False)
@@ -55,7 +57,9 @@ def main() -> None:
                            "token_cos_min": float(agree["min_cos"].min())}
     report["passed"] = passed
     print(json.dumps(report, indent=2))
-    (args.harvest / "tap_check.json").write_text(json.dumps(report, indent=2))
+    out = args.out or args.harvest
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "tap_check.json").write_text(json.dumps(report, indent=2))
     sys.exit(0 if passed else 1)
 
 
