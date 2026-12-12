@@ -93,8 +93,9 @@ if SECRETS:
     for name in SECRETS:
         try:
             env[name] = client.get_secret(name)
-        except Exception:
-            sys.exit(f"Kaggle Secret {{name}} is not attached to this run")
+        except Exception as exc:  # the client's message names the failure, never the secret's value
+            sys.exit(f"Kaggle Secret {{name}} could not be read ({{type(exc).__name__}}: {{exc}}); "
+                     "is it attached to this notebook (editor, Add-ons, Secrets)?")
 t0 = time.time()
 code = subprocess.call([sys.executable, str(CODE / SCRIPT), *args], env=env)
 print(f"elapsed {{(time.time() - t0) / 3600:.3f}} h, exit {{code}}", flush=True)

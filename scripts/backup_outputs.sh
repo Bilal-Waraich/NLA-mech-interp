@@ -1,6 +1,6 @@
 #!/bin/sh
-# Copy the project's outputs that exist only on this laptop (results/, kaggle_runs/, docs/, the split files and
-# label tables) to a backup folder, normally one inside Google Drive for desktop, which uploads it.
+# Copy the project's outputs that exist only on this laptop (results/, kaggle_runs/, docs/, the split files, label
+# tables, harvest id lists and image table) to a backup folder, normally one inside Google Drive for desktop, which uploads it.
 #
 # The destination comes from MEDINTERP_BACKUP_DIR or the gitignored .local/backup_dir, so that no personal path is written into the repository.
 # Nothing is deleted at the destination: a file removed here stays in the backup, so a mistake on the laptop
@@ -32,5 +32,5 @@ cd "$repo"
 rsync -a --relative ${1:+"$1"} --itemize-changes \
     --exclude '__pycache__/' --exclude '*.pyc' --exclude '.DS_Store' \
     --exclude 'kaggle_runs/_upload/' \
-    results/ kaggle_runs/ docs/ data/splits/ data/labels/ \
+    results/ kaggle_runs/ docs/ data/splits/ data/labels/ data/harvest_ids/ data/images.parquet \
     "$MEDINTERP_BACKUP_DIR/" | grep -c '^[>c]' | sed 's/^/files copied or updated: /'
