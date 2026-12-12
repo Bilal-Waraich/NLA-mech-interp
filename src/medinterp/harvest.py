@@ -59,6 +59,12 @@ def stage3_positions(seed: int, row: int, n_positions: int, n_tokens: int) -> np
     return np.sort(rng.choice(n_positions, size=n_tokens, replace=False)).astype(np.int32)
 
 
+def _log_flushed(message: str) -> None:
+    # Kaggle pipes the script's stdout to a file, which buffers it; without the flush the live log stays empty
+    # for hours and the progress of a running harvest cannot be followed (2026-12-12).
+    print(message, flush=True)
+
+
 def _open(path: Path, shape: tuple[int, ...], dtype, resume: bool) -> np.memmap:
     if resume and path.exists():
         arr = open_memmap(path, mode="r+")
@@ -71,7 +77,7 @@ def _open(path: Path, shape: tuple[int, ...], dtype, resume: bool) -> np.memmap:
 def harvest_dataset(tap: UMedPTTap, squeezer: Squeezer | None, rows: np.ndarray,
                     load_input: Callable[[int], torch.Tensor], out_dir: Path, spec: HarvestSpec,
                     device: str = "cpu", deadline: float | None = None,
-                    log: Callable[[str], None] = print) -> bool:
+                    log: Callable[[str], None] = _log_flushed) -> bool:
     """Harvest the images ``rows`` of one dataset into ``out_dir``; returns True when all are done.
 
     Parameters:
