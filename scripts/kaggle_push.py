@@ -39,14 +39,30 @@ PIP = {pip!r}
 INPUT, WORKING, CODE = Path("/kaggle/input"), Path("/kaggle/working"), Path("/tmp/medinterp")
 
 
+# Image sources (CheXpert, the competitions) mount folders with tens of thousands of entries; a full rglob of
+# /kaggle/input visits every image and ran past Kaggle's 12 h limit on 2026-12-10. The walk below lists a large
+# folder but does not enter its subfolders, and stops at MAX_DEPTH.
+MAX_DEPTH, MAX_ENTRIES = 6, 1000
+
+
+def matches(name):
+    hits = []
+    for current, dirs, files in os.walk(INPUT):
+        depth = len(Path(current).relative_to(INPUT).parts)
+        if name in files or name in dirs:
+            hits.append(Path(current) / name)
+        dirs[:] = [] if depth >= MAX_DEPTH or len(dirs) + len(files) > MAX_ENTRIES else sorted(dirs)
+    return sorted(hits)
+
+
 def find(name):
-    hits = sorted(p.parent for p in INPUT.rglob(name))
+    hits = [p.parent for p in matches(name)]
     if not hits:
         sys.exit(f"{{name}} not found under {{INPUT}}")
     return str(hits[0])
 
 
-archive = next(INPUT.rglob("medinterp_src.tar.gz"), None)
+archive = next(iter(matches("medinterp_src.tar.gz")), None)
 if archive is not None:
     CODE.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive) as t:

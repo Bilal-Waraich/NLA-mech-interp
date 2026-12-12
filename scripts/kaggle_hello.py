@@ -16,6 +16,7 @@ sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 import argparse
 import importlib
 import json
+import os
 from pathlib import Path
 
 # File names that identify each source wherever Kaggle mounts it (build spec section 4).
@@ -29,13 +30,35 @@ MARKERS = {
 }
 
 
-def tree(root: Path, depth: int) -> list[str]:
-    out = []
-    for path in sorted(root.iterdir()) if root.exists() else []:
-        out.append(str(path))
-        if path.is_dir() and depth > 1:
-            out.extend(tree(path, depth - 1)[:20])
-    return out
+# Folders that hold the images themselves: counted, never walked (a full walk of /kaggle/input visits about 300,000
+# files on a slow network file system and took hours on 2026-12-10).
+IMAGE_DIRS = {"train", "test", "valid", "images", "stage_2_train_images", "stage_2_test_images"}
+
+
+def shallow_walk(root: Path, max_depth: int = 4) -> tuple[dict[str, list[str]], dict[str, int], list[str]]:
+    """One walk of ``root`` down to ``max_depth`` that does not enter image folders.
+
+    Returns the folders holding each marker file, the entry count of every image folder met, and the folders seen.
+    Complexity: proportional to the non-image entries above ``max_depth``.
+    """
+    found: dict[str, list[str]] = {k: [] for k in MARKERS}
+    image_dirs: dict[str, int] = {}
+    seen: list[str] = []
+    base = len(root.parts)
+    for current, dirs, files in os.walk(root):
+        depth = len(Path(current).parts) - base
+        seen.append(current)
+        for source, marker in MARKERS.items():
+            if marker in files:
+                found[source].append(current)
+        keep = []
+        for d in dirs:
+            if d in IMAGE_DIRS:
+                image_dirs[os.path.join(current, d)] = sum(1 for _ in os.scandir(os.path.join(current, d)))
+            elif depth < max_depth:
+                keep.append(d)
+        dirs[:] = sorted(keep)
+    return found, image_dirs, seen
 
 
 def main() -> None:
@@ -59,13 +82,10 @@ def main() -> None:
             report["modules"][name] = f"failed: {exc}"
     import torch
     report["cuda"] = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
-    for source, marker in MARKERS.items():
-        hits = sorted(str(p.parent) for p in args.input.rglob(marker))
-        report["sources"][source] = hits[:5]
-    for folder in ("stage_2_train_images", "images"):
-        hits = sorted(args.input.rglob(folder))[:3]
-        report["sources"][f"dir:{folder}"] = [f"{h} ({sum(1 for _ in h.iterdir())} entries)" for h in hits]
-    report["input_tree"] = tree(args.input, 2)
+    found, image_dirs, seen = shallow_walk(args.input)
+    report["sources"] = {k: v[:5] for k, v in found.items()}
+    report["image_dirs"] = image_dirs
+    report["input_tree"] = seen[:200]
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "hello.json").write_text(json.dumps(report, indent=1))
     print(json.dumps({k: v for k, v in report.items() if k != "input_tree"}, indent=1))
