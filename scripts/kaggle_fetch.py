@@ -6,7 +6,9 @@ The account that owns a run is found by asking each project account in turn, so 
 command line. A run that is still running or queued is skipped with a message. Runs that Kaggle stopped at its
 12 h limit (CANCEL_ACKNOWLEDGED) keep their saved files and are downloaded like finished ones.
 
-Run:  ~/.venvs/nla-mech-interp/bin/python scripts/kaggle_fetch.py --study sweep_v1 <slug> [<slug> ...]
+``--no-arrays`` leaves every ``.npy`` file on Kaggle (harvest runs).
+
+Run:  ~/.venvs/nla-mech-interp/bin/python scripts/kaggle_fetch.py --study sweep_v1 <slug> [<slug> ...] [--no-arrays]
 """
 from __future__ import annotations
 
@@ -22,6 +24,9 @@ from kaggle_sync import kaggle, project_accounts  # noqa: E402  (sibling script:
 REPO = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 DOWNLOADABLE = {"complete", "error", "cancel_acknowledged"}
+# Harvest outputs hold gigabytes of UMedPT activations, which are kept on Kaggle (build spec section 6); this pattern
+# matches every file name that does not end in .npy.
+NO_ARRAYS = r"^(?!.*\.npy$)"
 
 
 def owner_and_status(slug: str) -> tuple[str, str] | None:
@@ -39,6 +44,8 @@ def main() -> None:
     ap.add_argument("slugs", nargs="+")
     ap.add_argument("--study", required=True, help="folder under results/, e.g. sweep_v1")
     ap.add_argument("--no-backup", action="store_true")
+    ap.add_argument("--no-arrays", action="store_true",
+                    help="skip .npy files: harvest activations stay on Kaggle, only logs and small files come down")
     args = ap.parse_args()
 
     fetched = 0
@@ -53,7 +60,8 @@ def main() -> None:
             continue
         dest = REPO / "results" / args.study / "kaggle" / slug
         dest.mkdir(parents=True, exist_ok=True)
-        res = kaggle(account, "kernels", "output", f"{account}/{slug}", "-p", str(dest), check=False)
+        pattern = ["--file-pattern", NO_ARRAYS] if args.no_arrays else []
+        res = kaggle(account, "kernels", "output", f"{account}/{slug}", "-p", str(dest), *pattern, check=False)
         if res.returncode != 0:
             print(f"{slug}: download failed")     # stderr is not echoed: it would show the account name
             continue
