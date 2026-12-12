@@ -9,7 +9,8 @@ the secret to the run in Kaggle's editor after its first push; the value is neve
 package the Kaggle image lacks before the script starts (pin the version, e.g. ``redivis==0.22.3``).
 
 Placeholders in the script arguments: ``{working}`` = /kaggle/working, ``{find:NAME}`` = the directory
-under /kaggle/input that contains a file or folder NAME.
+under /kaggle/input that contains a file or folder NAME, ``{mount:SLUG}`` = the mount folder of the source SLUG
+(``/kaggle/input/SLUG``, ``/kaggle/input/competitions/SLUG`` or ``/kaggle/input/datasets/<owner>/SLUG``).
 
 Run:  ~/.venvs/nla-mech-interp/bin/python scripts/kaggle_push.py bench-cpu --script scripts/benchmark_sae.py \
           --args "--device cpu --label kaggle_cpu --out {working}" [--gpu]
@@ -62,6 +63,17 @@ def find(name):
     return str(hits[0])
 
 
+# Kaggle mounts a source either as /kaggle/input/<slug> or as /kaggle/input/datasets/<owner>/<slug> and
+# /kaggle/input/competitions/<slug>; both layouts were seen on 2026-12-12 in consecutive runs. A source is therefore
+# located by its slug, never by a fixed path.
+def mount(slug):
+    hits = [p for p in [INPUT / slug, INPUT / "competitions" / slug, *sorted(INPUT.glob(f"datasets/*/{{slug}}"))]
+            if p.is_dir()]
+    if not hits:
+        sys.exit(f"source {{slug}} is not mounted under {{INPUT}}")
+    return str(hits[0])
+
+
 archive = next(iter(matches("medinterp_src.tar.gz")), None)
 if archive is not None:
     CODE.mkdir(parents=True, exist_ok=True)
@@ -71,6 +83,7 @@ else:  # Kaggle may have unpacked the archive itself
     CODE = Path(find("pyproject.toml"))
 args = [a.replace("{{working}}", str(WORKING)) for a in ARGS]
 args = [re.sub(r"\\{{find:([^}}]+)\\}}", lambda m: find(m.group(1)), a) for a in args]
+args = [re.sub(r"\\{{mount:([^}}]+)\\}}", lambda m: mount(m.group(1)), a) for a in args]
 env = {{**os.environ, "MEDINTERP_DATA": str(WORKING)}}
 if PIP:
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *PIP])

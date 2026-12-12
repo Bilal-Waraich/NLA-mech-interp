@@ -61,10 +61,25 @@ def shallow_walk(root: Path, max_depth: int = 4) -> tuple[dict[str, list[str]], 
     return found, image_dirs, seen
 
 
+def describe(path: Path) -> dict:
+    """Existence, symlink target and up to 10 entries of ``path``; never raises."""
+    info: dict = {"exists": path.exists(), "is_symlink": path.is_symlink()}
+    try:
+        info["resolved"] = str(path.resolve())
+        if path.is_dir():
+            with os.scandir(path) as entries:
+                info["entries"] = sorted(e.name for _, e in zip(range(10), entries))
+    except OSError as exc:
+        info["error"] = repr(exc)
+    return info
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", type=Path, default=Path("/kaggle/input"))
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--probe", type=Path, action="append", default=[],
+                    help="path to describe (exists, symlink target, first entries); repeatable")
     args = ap.parse_args()
     report: dict = {"python": sys.version.split()[0], "modules": {}, "sources": {}}
     for name in ("torch", "torchvision", "numpy", "pandas", "sklearn", "pydicom", "pylibjpeg", "pyarrow", "PIL",
@@ -86,6 +101,9 @@ def main() -> None:
     report["sources"] = {k: v[:5] for k, v in found.items()}
     report["image_dirs"] = image_dirs
     report["input_tree"] = seen[:200]
+    # A path that a listing shows but a script cannot open (header pass, 2026-12-12) is diagnosed here without
+    # walking any image folder.
+    report["probes"] = {str(p): describe(p) for p in args.probe}
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "hello.json").write_text(json.dumps(report, indent=1))
     print(json.dumps({k: v for k, v in report.items() if k != "input_tree"}, indent=1))
