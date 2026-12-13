@@ -61,7 +61,10 @@ def main() -> None:
         dest = REPO / "results" / args.study / "kaggle" / slug
         dest.mkdir(parents=True, exist_ok=True)
         pattern = ["--file-pattern", NO_ARRAYS] if args.no_arrays else []
-        res = kaggle(account, "kernels", "output", f"{account}/{slug}", "-p", str(dest), *pattern, check=False)
+        # The listing is paged (20 files by default); a harvest with one file per stage-3 grid needed about 170 calls
+        # and was rate-limited (HTTP 429) on 2026-12-12, so the largest page size is used.
+        res = kaggle(account, "kernels", "output", f"{account}/{slug}", "-p", str(dest), "--page-size", "200",
+                     *pattern, check=False)
         if res.returncode != 0:
             print(f"{slug}: download failed")     # stderr is not echoed: it would show the account name
             continue
