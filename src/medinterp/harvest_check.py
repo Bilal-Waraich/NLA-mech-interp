@@ -131,3 +131,55 @@ def stage_identity(features: torch.nn.Module, folder: Path, rows: list[int]) -> 
         max_abs = max(max_abs, float((stage4 - stored).abs().max()))
         min_cos = min(min_cos, float(torch.nn.functional.cosine_similarity(stage4, stored, dim=-1).min()))
     return {"rows": len(rows), "max_abs": max_abs, "min_token_cos": min_cos}
+
+
+def compare_rerun(rerun: Path, reference: Path, chunk: int = 256) -> dict:
+    """Compare a rerun of the first images of one dataset with the stored harvest of that dataset (build spec WP2a
+    acceptance: "a rerun of 50 images gives identical files").
+
+    Every ``.npy`` file of ``rerun`` is compared with the file of the same relative path in ``reference``. Arrays with
+    one row per image (the top-level files) are compared on the rerun's rows, which must be the first rows of the
+    reference; per-image files (``stage3_native/<row>.npy``, ``mlp_hidden/<row>.npy``) are compared whole.
+
+    Args:
+        rerun: ``<rerun harvest>/<dataset>/``.
+        reference: ``<full harvest>/<dataset>/``.
+        chunk: rows read at once.
+
+    Returns:
+        ``{"identical": bool, "n_rows": int, "files": {relative path: {"identical", "max_abs", "missing"}}}``.
+        ``identical`` is true only if every rerun file exists in the reference and matches it bit for bit.
+
+    Raises:
+        ValueError: if the rerun's ``rows.npy`` is not ``0..n-1`` (the comparison assumes a prefix of the harvest).
+
+    Reads the rerun once and the matching prefix of the reference once.
+    """
+    rows = np.load(rerun / "rows.npy")
+    n = len(rows)
+    if not np.array_equal(rows, np.arange(n)):
+        raise ValueError(f"{rerun}: rows.npy is not 0..{n - 1}; a rerun must cover the first images")
+    files: dict[str, dict] = {}
+    for path in sorted(rerun.rglob("*.npy")):
+        rel = path.relative_to(rerun).as_posix()
+        ref_path = reference / rel
+        if not ref_path.exists():
+            files[rel] = {"identical": False, "max_abs": None, "missing": True}
+            continue
+        new, old = np.load(path, mmap_mode="r"), np.load(ref_path, mmap_mode="r")
+        per_image = path.parent != rerun
+        if per_image:
+            new_parts, old_parts = [new], [old]
+        else:
+            new_parts = [new[i:i + chunk] for i in range(0, n, chunk)]
+            old_parts = [old[i:min(i + chunk, n)] for i in range(0, n, chunk)]
+        same, max_abs = True, 0.0
+        for a, b in zip(new_parts, old_parts):
+            if a.shape != b.shape or a.dtype != b.dtype:
+                same, max_abs = False, float("inf")
+                break
+            same &= bool(np.array_equal(a, b))
+            if np.issubdtype(a.dtype, np.number) and a.size:
+                max_abs = max(max_abs, float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))))
+        files[rel] = {"identical": same, "max_abs": max_abs, "missing": False}
+    return {"identical": all(f["identical"] for f in files.values()) and bool(files), "n_rows": n, "files": files}

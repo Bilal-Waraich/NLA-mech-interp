@@ -75,3 +75,42 @@ def test_sample_that_disagrees_with_its_grid_or_positions_is_caught(harvested, t
     problems = check_dataset(broken, N, GRID_ROWS, **SMALL)["problems"]
     assert any("differs from its stored grid" in p for p in problems)
     assert any("stage3_positions" in p for p in problems)
+
+
+def test_a_rerun_of_the_first_images_is_identical(harvested, tmp_path):
+    from medinterp.harvest_check import compare_rerun
+    tap, folder = harvested
+    rerun = tmp_path / "rerun" / "rsna"
+    spec = HarvestSpec(native=True, stage3_tokens=8, stage3_native_rows=GRID_ROWS & {0, 1, 2}, batch_size=2)
+    assert harvest_dataset(tap, Squeezer().eval(), np.arange(3), fake_input, rerun, spec, log=lambda _: None)
+    # The squeezer is freshly initialised in both runs only if seeded alike; drop its output from the comparison.
+    (rerun / "squeezed.npy").unlink()
+    result = compare_rerun(rerun, folder)
+    assert result["n_rows"] == 3
+    assert result["identical"], result["files"]
+    assert "stage3_native/1.npy" in result["files"]
+
+
+def test_a_changed_value_or_a_missing_file_is_reported(harvested, tmp_path):
+    from medinterp.harvest_check import compare_rerun
+    _, folder = harvested
+    rerun = copy_of(folder, tmp_path)
+    (rerun / "squeezed.npy").unlink()
+    tokens = np.load(rerun / "tokens.npy")
+    tokens[0, 0, 0] += np.float16(1.0)
+    np.save(rerun / "tokens.npy", tokens)
+    np.save(rerun / "extra.npy", np.zeros(N))
+    result = compare_rerun(rerun, folder)
+    assert not result["identical"]
+    assert not result["files"]["tokens.npy"]["identical"] and result["files"]["tokens.npy"]["max_abs"] >= 0.5
+    assert result["files"]["extra.npy"]["missing"]
+    assert result["files"]["pooled.npy"]["identical"]
+
+
+def test_a_rerun_that_does_not_start_at_row_zero_is_refused(harvested, tmp_path):
+    from medinterp.harvest_check import compare_rerun
+    _, folder = harvested
+    rerun = copy_of(folder, tmp_path)
+    np.save(rerun / "rows.npy", np.arange(1, N + 1))
+    with pytest.raises(ValueError):
+        compare_rerun(rerun, folder)
