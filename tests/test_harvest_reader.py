@@ -102,3 +102,43 @@ def test_rms_dataset_reproduces_the_archived_centring_when_every_image_counts_as
     theirs = torch.cat([x for _, x in centred.iter_token_chunks("tb", 256)])
     cos = torch.nn.functional.cosine_similarity(mine, theirs, dim=1)
     assert cos.min() > 0.999 and (mine - theirs).norm(dim=1).max() / 1024 < 0.01
+
+
+def _train_tokens(reader, splits, names=("a", "b")):
+    return torch.cat([_all(reader, n).view(-1, 4, 8)[torch.from_numpy(splits[n]["train"])].reshape(-1, 8)
+                      for n in names])
+
+
+def test_balanced_global_centres_at_the_mean_of_dataset_means_and_scales_to_sqrt_d(tmp_path):
+    splits = _harvest(tmp_path, sizes=(("a", 40), ("b", 10)))
+    reader = HarvestActivations(tmp_path, splits)
+    assert reader.normalisation == "balanced_global"
+    stats = reader.stats
+    # Balanced: the centre is halfway between the dataset means, not pulled towards the larger dataset.
+    halfway = (stats["dataset_means"]["a"].astype(np.float64) + stats["dataset_means"]["b"]) / 2
+    assert np.allclose(stats["centre"], halfway, atol=1e-5)
+    train = _train_tokens(reader, splits)
+    assert train.norm(dim=1).mean().item() == pytest.approx(np.sqrt(8), rel=1e-3)
+    # The pooled train mean is not zero: dataset a has 4x the train images of b.
+    assert train.mean(0).abs().max() > 1e-2
+    raw = np.load(tmp_path / "a" / "tokens.npy").astype(np.float64).reshape(-1, 8)
+    manual = (raw - stats["centre"].astype(np.float64)) * stats["scale"]
+    assert np.allclose(_all(reader, "a").numpy(), manual, atol=1e-3)
+
+
+def test_balanced_global_takes_a_given_centre(tmp_path):
+    splits = _harvest(tmp_path)
+    centre = np.full(8, 0.5)
+    reader = HarvestActivations(tmp_path, splits, centre=centre)
+    assert np.allclose(reader.stats["centre"], centre) and reader.stats["centre_given"]
+    with pytest.raises(ValueError):
+        HarvestActivations(tmp_path, splits, "rms_dataset", centre=centre)
+
+
+def test_whitened_gives_identity_covariance_on_train_tokens(tmp_path):
+    splits = _harvest(tmp_path, sizes=(("a", 300), ("b", 200)))
+    reader = HarvestActivations(tmp_path, splits, "whitened")
+    train = _train_tokens(reader, splits)
+    # Whitening uses the second moment about the balanced centre, so that moment is the identity.
+    second = train.T @ train / train.shape[0]
+    assert torch.allclose(second, torch.eye(8, dtype=torch.float64), atol=1e-3)

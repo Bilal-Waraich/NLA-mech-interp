@@ -12,6 +12,14 @@ Normalisations (protocol section 2, 2026-11-25):
                   subtracted. Primary for UMedPT's RQ1 analyses.
 ``scale_global``  one scale per encoder, so that the mean norm of the train tokens is sqrt(d), then the mean of all
                   train tokens (pooled over datasets) subtracted. Primary for P2.2 and across encoders.
+``balanced_global`` (protocol section 2, 2026-12-17; the default for every encoder) one centre per encoder, the
+                  dataset-balanced mean of the train tokens (the mean of the per-dataset means), subtracted; then one
+                  scale, so that the mean norm of the centred train tokens (all of them pooled) is sqrt(d). An SAE
+                  trained on these tokens starts with its decoder bias at zero, which is this centre. ``centre``
+                  replaces the mean by another centre of the same space (the geometric median, if the
+                  diagnostics choose it).
+``whitened``      ``balanced_global`` followed by PCA whitening with the second moment of the centred train tokens
+                  (variant).
 ``raw``           the stored values, for checks.
 
 Only train images enter the statistics, so the val and test images do not shape their own centring (the thesis
@@ -28,7 +36,7 @@ import torch
 
 from .archive import DatasetBlock
 
-NORMALISATIONS = ("rms_dataset", "scale_global", "raw")
+NORMALISATIONS = ("balanced_global", "whitened", "rms_dataset", "scale_global", "raw")
 GRIDS = {"pooled": "tokens.npy", "native": "tokens_native.npy"}
 
 
@@ -42,15 +50,17 @@ class HarvestActivations:
     """
 
     def __init__(self, root: Path | str, splits: dict[str, dict[str, np.ndarray]] | None = None,
-                 normalisation: str = "rms_dataset", grid: str = "pooled", datasets: list[str] | None = None,
-                 chunk_images: int = 512) -> None:
+                 normalisation: str = "balanced_global", grid: str = "pooled", datasets: list[str] | None = None,
+                 chunk_images: int = 512, centre: np.ndarray | None = None) -> None:
         if normalisation not in NORMALISATIONS:
             raise ValueError(f"normalisation must be one of {NORMALISATIONS}, got {normalisation!r}")
         if grid not in GRIDS:
             raise ValueError(f"grid must be one of {tuple(GRIDS)}, got {grid!r}")
         if normalisation != "raw" and splits is None:
             raise ValueError(f"normalisation {normalisation!r} needs the split masks")
-        self.root, self.normalisation, self.grid = Path(root), normalisation, grid
+        if centre is not None and normalisation not in ("balanced_global", "whitened"):
+            raise ValueError("a given centre is used only by balanced_global and whitened")
+        self.root, self.normalisation, self.grid, self._centre = Path(root), normalisation, grid, centre
         names = datasets or sorted(p.name for p in self.root.iterdir() if (p / GRIDS[grid]).exists())
         self._tokens: dict[str, np.ndarray] = {}
         self.blocks: dict[str, DatasetBlock] = {}
@@ -92,6 +102,8 @@ class HarvestActivations:
                     count += x.shape[0]
                 means[name] = (total / max(count, 1)).astype(np.float32)
             return {"normalisation": "rms_dataset", "token_norm": float(d), "means": means}
+        if self.normalisation in ("balanced_global", "whitened"):
+            return self._balanced_statistics(train, chunk_images)
         norm_sum, total, count = 0.0, np.zeros(d), 0
         for name in self.dataset_names:
             for x in self._raw_chunks(name, train[name], chunk_images):
@@ -102,6 +114,38 @@ class HarvestActivations:
         return {"normalisation": "scale_global", "scale": float(scale),
                 "mean": (scale * total / max(count, 1)).astype(np.float32)}
 
+    def _balanced_statistics(self, train: dict[str, np.ndarray], chunk_images: int) -> dict:
+        d = self.d_model
+        means = {}
+        for name in self.dataset_names:
+            total, count = np.zeros(d), 0
+            for x in self._raw_chunks(name, train[name], chunk_images):
+                total += x.sum(axis=0)
+                count += x.shape[0]
+            means[name] = total / max(count, 1)
+        centre = (np.mean(list(means.values()), axis=0) if self._centre is None
+                  else np.asarray(self._centre, dtype=np.float64))
+        norm_sum, count, second = 0.0, 0, np.zeros((d, d))
+        for name in self.dataset_names:
+            for x in self._raw_chunks(name, train[name], chunk_images):
+                c = x - centre
+                norm_sum += float(np.linalg.norm(c, axis=1).sum())
+                count += c.shape[0]
+                if self.normalisation == "whitened":
+                    second += c.T @ c
+        scale = np.sqrt(d) / (norm_sum / max(count, 1))
+        stats = {"normalisation": self.normalisation, "centre": centre.astype(np.float32), "scale": float(scale),
+                 "dataset_means": {n: m.astype(np.float32) for n, m in means.items()},
+                 "centre_given": self._centre is not None}
+        if self.normalisation == "whitened":
+            # Covariance of the scaled, centred train tokens; directions with no variance are left at zero rather
+            # than divided by zero, so a rank-deficient harvest whitens on its own span.
+            eigval, eigvec = np.linalg.eigh(second * scale ** 2 / max(count, 1))
+            keep = eigval > eigval.max() * 1e-10
+            inv_sqrt = np.where(keep, 1.0 / np.sqrt(np.clip(eigval, 1e-300, None)), 0.0)
+            stats["whiten"] = (eigvec * inv_sqrt).astype(np.float32)   # x @ whiten: PCA coordinates, unit variance
+        return stats
+
     # ------------------------------------------------------------------ reading
 
     def normalise(self, name: str, x: torch.Tensor) -> torch.Tensor:
@@ -111,6 +155,9 @@ class HarvestActivations:
         if self.normalisation == "rms_dataset":
             x = x * (self.d_model / x.norm(dim=1, keepdim=True).clamp_min(1e-12))
             return x - torch.from_numpy(self.stats["means"][name])
+        if self.normalisation in ("balanced_global", "whitened"):
+            x = (x - torch.from_numpy(self.stats["centre"])) * self.stats["scale"]
+            return x @ torch.from_numpy(self.stats["whiten"]) if self.normalisation == "whitened" else x
         return x * self.stats["scale"] - torch.from_numpy(self.stats["mean"])
 
     def iter_token_chunks(self, dataset: str, images_per_chunk: int = 512) -> Iterator[tuple[int, torch.Tensor]]:
