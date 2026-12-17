@@ -10,7 +10,8 @@ package the Kaggle image lacks before the script starts (pin the version, e.g. `
 
 Placeholders in the script arguments: ``{working}`` = /kaggle/working, ``{find:NAME}`` = the directory
 under /kaggle/input that contains a file or folder NAME, ``{mount:SLUG}`` = the mount folder of the source SLUG
-(``/kaggle/input/SLUG``, ``/kaggle/input/competitions/SLUG`` or ``/kaggle/input/datasets/<owner>/SLUG``).
+(``/kaggle/input/SLUG``, ``/kaggle/input/competitions/SLUG``, ``/kaggle/input/datasets/<owner>/SLUG`` or, for the
+output of an earlier run, ``/kaggle/input/notebooks/<owner>/SLUG``).
 
 Run:  ~/.venvs/nla-mech-interp/bin/python scripts/kaggle_push.py bench-cpu --script scripts/benchmark_sae.py \
           --args "--device cpu --label kaggle_cpu --out {working}" [--gpu]
@@ -67,7 +68,8 @@ def find(name):
 # /kaggle/input/competitions/<slug>; both layouts were seen on 2026-12-12 in consecutive runs. A source is therefore
 # located by its slug, never by a fixed path.
 def mount(slug):
-    hits = [p for p in [INPUT / slug, INPUT / "competitions" / slug, *sorted(INPUT.glob(f"datasets/*/{{slug}}"))]
+    hits = [p for p in [INPUT / slug, INPUT / "competitions" / slug, *sorted(INPUT.glob(f"datasets/*/{{slug}}")),
+                                  *sorted(INPUT.glob(f"notebooks/*/{{slug}}"))]
             if p.is_dir()]
     if not hits:
         sys.exit(f"source {{slug}} is not mounted under {{INPUT}}")
