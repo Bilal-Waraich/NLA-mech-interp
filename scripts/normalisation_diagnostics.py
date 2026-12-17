@@ -1,0 +1,88 @@
+"""Normalisation diagnostics per encoder (protocol section 2; build spec WP2b) on the core harvest, before any SAE.
+
+Reads ``<harvest>/<encoder>/<dataset>/tokens.npy`` (pooled 7 x 7 tokens, the layout of ``harvest_multi.py``; for
+UMedPT give ``--harvest-for umedpt=<root>`` with the layout of ``harvest.py``), the split table and the harvest
+ids. Uses train images only. Writes ``<out>/<encoder>.json`` and ``<out>/<encoder>.median.npy``.
+
+Run (Kaggle CPU):
+  python scripts/normalisation_diagnostics.py --harvest <root> --encoders raddino txrv biomedclip \
+    --ids-dir .../harvest_ids --label-dir .../labels --split .../splits/v1.csv --settings 1024:8 1024:16 \
+    1024:32 4096:32 --out /kaggle/working/diag
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path as _Path
+
+sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from medinterp.data.harvest_reader import HarvestActivations
+from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids
+from medinterp.data.splits import split_masks
+from medinterp.eval.normalisation_diagnostics import diagnostics
+from medinterp.runinfo import write_config
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--harvest", type=Path, help="root holding <encoder>/<dataset>/tokens.npy")
+    ap.add_argument("--harvest-for", action="append", default=[], help="<encoder>=<root of <dataset>/tokens.npy>")
+    ap.add_argument("--encoders", nargs="+", required=True)
+    ap.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS)
+    ap.add_argument("--ids-dir", type=Path, required=True)
+    ap.add_argument("--label-dir", type=Path, required=True)
+    ap.add_argument("--split", type=Path, required=True)
+    ap.add_argument("--settings", nargs="+", required=True, help="<n_latents>:<k> of the untrained SAEs")
+    ap.add_argument("--sample-per-dataset", type=int, default=50_000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--chunk-images", type=int, default=256)
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    roots = {e: (args.harvest / e if args.harvest else None) for e in args.encoders}
+    for value in args.harvest_for:
+        enc, _, root = value.partition("=")
+        roots[enc] = Path(root)
+    missing = [e for e, r in roots.items() if r is None]
+    if missing:
+        sys.exit(f"no harvest root for {missing}")
+    settings = [tuple(int(v) for v in s.split(":")) for s in args.settings]
+    manifests = manifests_from_ids(read_harvest_ids(args.ids_dir), args.label_dir)
+    masks = split_masks(pd.read_csv(args.split, dtype=str), {d: manifests[d] for d in args.datasets})
+    args.out.mkdir(parents=True, exist_ok=True)
+    write_config(args.out, {k: str(v) for k, v in vars(args).items()}, REPO, split_file=args.split)
+
+    for enc in args.encoders:
+        reader = HarvestActivations(roots[enc], masks, "balanced_global", datasets=args.datasets,
+                                    chunk_images=args.chunk_images)
+        train = {d: np.flatnonzero(masks[d]["train"]) for d in args.datasets}
+
+        def source(d, reader=reader, train=train):
+            return lambda: reader._raw_chunks(d, train[d], args.chunk_images)
+
+        def normalised(reader=reader, train=train):
+            for d in args.datasets:
+                for i in range(0, train[d].size, args.chunk_images):
+                    yield reader.tokens(d, train[d][i:i + args.chunk_images])
+
+        out = diagnostics({d: source(d) for d in args.datasets}, normalised, settings,
+                          args.sample_per_dataset, args.seed)
+        np.save(args.out / f"{enc}.median.npy", out.pop("geometric_median"))
+        out.update({"encoder": enc, "d_model": reader.d_model, "scale": reader.stats["scale"]})
+        (args.out / f"{enc}.json").write_text(json.dumps(out, indent=1))
+        print(f"{enc}: gamma {out['gamma']:.3f}, participation ratio {out['participation_ratio']:.1f}, "
+              f"effective rank {out['effective_rank']:.1f}, median distance {out['median_distance_in_spread']:.3f}, "
+              f"dead at init {out['dead_at_init']}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
