@@ -397,6 +397,36 @@ def run_dir_checkpoint(out_root: Path, run_id: str, step: int) -> Path:
 # ---------------------------------------------------------------- evaluation helpers
 
 
+def val_statistics(sae: TopKSAE, acts, masks: Mapping[str, Mapping[str, np.ndarray]], device: str) -> dict:
+    """Mean L0 per val token, FVE on val tokens and latents that never fire on val, in one pass.
+
+    ``acts`` is an ``ArchivedActivations`` or ``HarvestActivations`` (tokens as the SAE was trained on them).
+
+    Complexity: O(N_val * d_model * d_sae).
+    """
+    sae_dev = TopKSAE(*(t.to(device) for t in (sae.W_enc, sae.b_enc, sae.W_dec, sae.b_dec)), sae.k)
+    n, nnz, sse, s1, s2 = 0, 0.0, 0.0, None, None
+    fired = torch.zeros(sae.d_sae, dtype=torch.bool, device=device)
+    for name in acts.blocks:
+        val = masks[name]["val"]
+        for img0, x in acts.iter_token_chunks(name, 1024):
+            n_img = x.shape[0] // acts.n_patches
+            keep = np.repeat(val[img0:img0 + n_img], acts.n_patches)
+            if not keep.any():
+                continue
+            xv = x[torch.from_numpy(keep)].float().to(device)
+            z = sae_dev.encode(xv)
+            active = z > 0
+            nnz += float(active.sum())
+            fired |= active.any(0)
+            sse += float((xv - sae_dev.decode(z)).pow(2).sum())
+            s1 = xv.sum(0) if s1 is None else s1 + xv.sum(0)
+            s2 = xv.pow(2).sum(0) if s2 is None else s2 + xv.pow(2).sum(0)
+            n += len(xv)
+    total_var = float((s2 - s1.pow(2) / n).sum())
+    return {"n_val_tokens": n, "mean_l0": nnz / n, "fve": 1 - sse / total_var, "n_dead_on_val": int((~fired).sum())}
+
+
 def seed_pairs(names: list[str]) -> list[tuple[str, str]]:
     return list(itertools.combinations(names, 2))
 

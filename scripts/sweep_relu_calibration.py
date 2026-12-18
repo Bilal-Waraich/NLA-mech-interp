@@ -29,38 +29,10 @@ from medinterp.data.archive import DEFAULT_RUN_DIR
 from medinterp.data.manifests import DEFAULT_LABEL_DIR
 from medinterp.dictionaries.sae import TopKSAE
 from medinterp.stage0_v1 import load_context
-from medinterp.sweep import pick_l1_coefficients
+from medinterp.sweep import pick_l1_coefficients, val_statistics
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = Path(os.environ.get("MEDINTERP_DATA", REPO))
-
-
-def val_statistics(sae: TopKSAE, ctx, device: str) -> dict:
-    """Mean L0 per val token, FVE on val tokens and latents that never fire on val, in one pass.
-
-    Complexity: O(N_val * d_model * d_sae).
-    """
-    sae_dev = TopKSAE(*(t.to(device) for t in (sae.W_enc, sae.b_enc, sae.W_dec, sae.b_dec)), sae.k)
-    n, nnz, sse, s1, s2 = 0, 0.0, 0.0, None, None
-    fired = torch.zeros(sae.d_sae, dtype=torch.bool, device=device)
-    for name in ctx.acts.blocks:
-        val = ctx.masks[name]["val"]
-        for img0, x in ctx.acts.iter_token_chunks(name, 1024):
-            n_img = x.shape[0] // ctx.acts.n_patches
-            keep = np.repeat(val[img0:img0 + n_img], ctx.acts.n_patches)
-            if not keep.any():
-                continue
-            xv = x[torch.from_numpy(keep)].float().to(device)
-            z = sae_dev.encode(xv)
-            active = z > 0
-            nnz += float(active.sum())
-            fired |= active.any(0)
-            sse += float((xv - sae_dev.decode(z)).pow(2).sum())
-            s1 = xv.sum(0) if s1 is None else s1 + xv.sum(0)
-            s2 = xv.pow(2).sum(0) if s2 is None else s2 + xv.pow(2).sum(0)
-            n += len(xv)
-    total_var = float((s2 - s1.pow(2) / n).sum())
-    return {"n_val_tokens": n, "mean_l0": nnz / n, "fve": 1 - sse / total_var, "n_dead_on_val": int((~fired).sum())}
 
 
 def main() -> None:
@@ -84,7 +56,7 @@ def main() -> None:
             print(f"{row.run_id}: not finished, skipped", flush=True)
             continue
         sae = TopKSAE.from_checkpoint(run / f"step_{int(row.steps)}")
-        stats = val_statistics(sae, ctx, args.device)
+        stats = val_statistics(sae, ctx.acts, ctx.masks, args.device)
         records.append({"run_id": row.run_id, "d_sae": int(row.d_sae), "l1_coeff": float(row.l1_coeff), **stats})
         print(f"{row.run_id}: L0 {stats['mean_l0']:.2f}, FVE {stats['fve']:.4f}, dead {stats['n_dead_on_val']}",
               flush=True)
