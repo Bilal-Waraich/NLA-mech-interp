@@ -21,7 +21,7 @@ import json
 import math
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
@@ -346,7 +346,8 @@ def train_run(row, data: dict[str, np.ndarray], train_rows: dict[str, np.ndarray
     if (out / "DONE.json").exists():
         return RunResult(row["run_id"], "skipped", int(row["steps"]), 0.0)
     out.mkdir(parents=True, exist_ok=True)
-    cfg = train_config(row)
+    # The SAE's width follows the data: encoders differ (768 for RAD-DINO and BiomedCLIP, 1024 for UMedPT).
+    cfg = replace(train_config(row), d_model=int(next(iter(data.values())).shape[1]))
     fixed = None
     if row["decoder"] == "frozen_isotropic":
         from .dictionaries.baselines import isotropic_directions

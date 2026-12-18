@@ -25,29 +25,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from medinterp.data.harvest_reader import HarvestActivations
+from medinterp.data.harvest_reader import HarvestActivations, merged_root
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids
 from medinterp.data.splits import split_masks
 from medinterp.eval.normalisation_diagnostics import dead_at_init, diagnostics
 from medinterp.runinfo import write_config
 
 REPO = Path(__file__).resolve().parents[1]
-
-
-def merged_root(encoder: str, harvests: list[Path], datasets: list[str], merge_dir: Path) -> Path:
-    """A folder ``<merge_dir>/<encoder>`` with one link per dataset to the first harvest root that holds it, so the
-    reader sees one root. Exits naming the dataset if no root holds it."""
-    out = merge_dir / encoder
-    out.mkdir(parents=True, exist_ok=True)
-    for d in datasets:
-        hits = [h / encoder / d for h in harvests if (h / encoder / d / "tokens.npy").exists()]
-        if not hits:
-            sys.exit(f"{encoder}/{d}: tokens.npy in none of {[str(h) for h in harvests]}")
-        link = out / d
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to(hits[0].resolve(), target_is_directory=True)
-    return out
 
 
 def main() -> None:

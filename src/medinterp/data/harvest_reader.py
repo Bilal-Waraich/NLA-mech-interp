@@ -172,3 +172,19 @@ class HarvestActivations:
         rows = np.asarray(rows)
         raw = torch.from_numpy(np.asarray(self._tokens[dataset][rows], dtype=np.float32))
         return self.normalise(dataset, raw.reshape(-1, self.d_model))
+
+
+def merged_root(encoder: str, harvests: list[Path], datasets: list[str], merge_dir: Path) -> Path:
+    """A folder ``<merge_dir>/<encoder>`` with one link per dataset to the first harvest root that holds it, so the
+    reader sees one root. Raises FileNotFoundError naming the dataset if no root holds it."""
+    out = merge_dir / encoder
+    out.mkdir(parents=True, exist_ok=True)
+    for d in datasets:
+        hits = [h / encoder / d for h in harvests if (h / encoder / d / "tokens.npy").exists()]
+        if not hits:
+            raise FileNotFoundError(f"{encoder}/{d}: tokens.npy in none of {[str(h) for h in harvests]}")
+        link = out / d
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(hits[0].resolve(), target_is_directory=True)
+    return out

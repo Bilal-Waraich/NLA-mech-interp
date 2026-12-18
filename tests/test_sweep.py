@@ -149,6 +149,17 @@ def _data():
     return {"a": rng.normal(size=(500, 1024)).astype(np.float16), "b": rng.normal(size=(500, 1024)).astype(np.float16)}
 
 
+def test_train_run_takes_the_width_from_the_data(tmp_path):
+    rng = np.random.default_rng(1)
+    data = {"a": rng.normal(size=(300, 768)).astype(np.float16), "b": rng.normal(size=(300, 768)).astype(np.float16)}
+    res = train_run(_row(), data, {"a": np.arange(300), "b": np.arange(300)}, tmp_path, "cpu", time.time() + 3600,
+                    lambda *_: None)
+    assert res.status == "done"
+    from medinterp.dictionaries.sae import TopKSAE
+    sae = TopKSAE.from_checkpoint(tmp_path / "toy_i0_b0" / "step_40")
+    assert tuple(sae.W_dec.shape) == (32, 768)
+
+
 def test_train_run_pause_resume_matches_uninterrupted(tmp_path):
     data, rows = _data(), {"a": np.arange(400), "b": np.arange(300)}
     quiet = lambda *_: None
