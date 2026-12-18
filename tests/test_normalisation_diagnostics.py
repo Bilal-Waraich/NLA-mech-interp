@@ -6,7 +6,8 @@ import pytest
 import torch
 
 from medinterp.eval.normalisation_diagnostics import (balanced_moments, dead_at_init, diagnostics,
-                                                      geometric_median, mean_distances, spectrum_measures,
+                                                      geometric_median, mean_distances, mean_median,
+                                                      spectrum_measures,
                                                       token_sample)
 
 
@@ -31,6 +32,21 @@ def test_spectrum_measures_count_equal_directions():
     assert m["effective_rank"] == pytest.approx(3.0)
     one = spectrum_measures(np.diag([5.0, 0, 0]))
     assert one["participation_ratio"] == pytest.approx(1.0) and one["effective_rank"] == pytest.approx(1.0)
+
+
+def test_eigen_effective_rank_weights_large_directions_more_than_singular_values_do():
+    m = spectrum_measures(np.diag([4.0, 1.0]))
+    p_eig = np.array([0.8, 0.2])
+    p_sv = np.array([2.0, 1.0]) / 3.0
+    assert m["effective_rank_eigen"] == pytest.approx(np.exp(-(p_eig * np.log(p_eig)).sum()))
+    assert m["effective_rank"] == pytest.approx(np.exp(-(p_sv * np.log(p_sv)).sum()))
+    assert m["effective_rank_eigen"] < m["effective_rank"]
+
+
+def test_mean_median_reports_norm_ratio_and_cosine():
+    out = mean_median(np.array([2.0, 0.0]), np.array([1.0, 1.0]))
+    assert out["norm_ratio"] == pytest.approx(2.0 / np.sqrt(2.0))
+    assert out["cosine"] == pytest.approx(1.0 / np.sqrt(2.0))
 
 
 def test_geometric_median_resists_an_outlier_that_moves_the_mean():

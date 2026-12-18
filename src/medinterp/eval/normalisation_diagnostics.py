@@ -7,12 +7,16 @@ the ``balanced_global`` centre, so a large dataset does not set the centre on it
   that mean (Simon et al. 2026).
 - ``participation_ratio`` and ``effective_rank`` of the centred tokens: (sum of covariance eigenvalues)^2 / sum of
   squared eigenvalues, and exp of the entropy of the normalised singular values (Roy and Vetterli 2007, the
-  definition ``eval.subspace.effective_rank`` uses).
+  definition ``eval.subspace.effective_rank`` uses). ``effective_rank_eigen`` is the same entropy over the normalised
+  eigenvalues instead, the quantity Simon et al. (2026, section 8) compare with a share of the hidden dimension to
+  find activations too low-rank for centring alone.
 - ``geometric_median``: weighted Weiszfeld iteration on a seeded token sample; reported as its distance from the
   balanced mean in units of the spread around the median. The protocol's choice between mean and median is made
   from this number by a person, not here.
 - ``dead_at_init``: share of latents of an untrained SAE (``baselines.random_sae``, decoder bias at zero, which is
   the centre after normalisation) that never enter the top-k on the normalised train tokens.
+- ``mean_median``: norm of the balanced mean over the norm of the geometric median, and the cosine between the two
+  (the quantities of Simon et al. 2026, Appendix D.5, where outlier tokens drag the mean away from the median).
 - ``mean_distances``: distances between the balanced, the pooled and any further (extension) means, in units of
   the spread.
 """
@@ -59,13 +63,25 @@ def balanced_moments(sources: dict[str, ChunkSource]) -> dict:
 
 
 def spectrum_measures(second_moment: np.ndarray) -> dict[str, float]:
-    """Participation ratio and effective rank from the second moment of the centred tokens."""
+    """Participation ratio and the two effective ranks (over singular values and over eigenvalues) from the second
+    moment of the centred tokens."""
     eig = np.clip(np.linalg.eigvalsh(second_moment), 0.0, None)
     participation = float(eig.sum() ** 2 / (eig ** 2).sum())
-    singular = np.sqrt(eig)
-    p = singular / singular.sum()
+    return {"participation_ratio": participation, "effective_rank": _entropy_rank(np.sqrt(eig)),
+            "effective_rank_eigen": _entropy_rank(eig)}
+
+
+def _entropy_rank(values: np.ndarray) -> float:
+    """exp of the entropy of ``values`` normalised to sum to one (Roy and Vetterli 2007)."""
+    p = values / values.sum()
     p = p[p > 0]
-    return {"participation_ratio": participation, "effective_rank": float(np.exp(-(p * np.log(p)).sum()))}
+    return float(np.exp(-(p * np.log(p)).sum()))
+
+
+def mean_median(mean: np.ndarray, median: np.ndarray) -> dict[str, float]:
+    """Norm ratio and cosine of the mean and the geometric median (raw, uncentred vectors)."""
+    nm, nmed = float(np.linalg.norm(mean)), float(np.linalg.norm(median))
+    return {"norm_ratio": nm / nmed, "cosine": float(mean @ median / (nm * nmed))}
 
 
 def geometric_median(points: np.ndarray, weights: np.ndarray, start: np.ndarray, max_iter: int = 200,
@@ -149,6 +165,7 @@ def diagnostics(sources: dict[str, ChunkSource], normalised_chunks: Callable[[],
         "gamma": float(np.linalg.norm(balanced) / spread),
         **spectrum_measures(mom["second_moment"]),
         "median_distance_in_spread": float(np.linalg.norm(balanced - median) / spread_median),
+        "mean_median": mean_median(balanced, median),
         "median_iterations": iterations, "median_sample": int(points.shape[0]),
         "dead_at_init": dead_at_init(normalised_chunks(), d, settings, seed),
         "mean_distances_in_spread": mean_distances(means, spread),

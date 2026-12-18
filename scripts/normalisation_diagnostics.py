@@ -2,7 +2,9 @@
 
 Reads ``<harvest>/<encoder>/<dataset>/tokens.npy`` (pooled 7 x 7 tokens, the layout of ``harvest_multi.py``; for
 UMedPT give ``--harvest-for umedpt=<root>`` with the layout of ``harvest.py``), the split table and the harvest
-ids. Uses train images only. Writes ``<out>/<encoder>.json`` and ``<out>/<encoder>.median.npy``.
+ids. Uses train images only. Besides the mean-centred tokens, the share of latents dead at initialisation is also
+measured with the geometric median as centre and on whitened tokens (``dead_at_init_by_centre``), so the choice
+between mean and median and the low-rank exception of Simon et al. (2026) can be judged side by side. Writes ``<out>/<encoder>.json`` and ``<out>/<encoder>.median.npy``.
 
 Run (Kaggle CPU):
   python scripts/normalisation_diagnostics.py --harvest <root> --encoders raddino txrv biomedclip \
@@ -26,7 +28,7 @@ import pandas as pd
 from medinterp.data.harvest_reader import HarvestActivations
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids
 from medinterp.data.splits import split_masks
-from medinterp.eval.normalisation_diagnostics import diagnostics
+from medinterp.eval.normalisation_diagnostics import dead_at_init, diagnostics
 from medinterp.runinfo import write_config
 
 REPO = Path(__file__).resolve().parents[1]
@@ -97,12 +99,26 @@ def main() -> None:
 
         out = diagnostics({d: source(d) for d in args.datasets}, normalised, settings,
                           args.sample_per_dataset, args.seed)
-        np.save(args.out / f"{enc}.median.npy", out.pop("geometric_median"))
+        median = out.pop("geometric_median")
+        np.save(args.out / f"{enc}.median.npy", median)
+        by_centre = {"mean": out["dead_at_init"]}
+        for label, variant in (("median", HarvestActivations(roots[enc], masks, "balanced_global",
+                                                              datasets=args.datasets, chunk_images=args.chunk_images,
+                                                              centre=median.astype(np.float64))),
+                               ("whitened", HarvestActivations(roots[enc], masks, "whitened", datasets=args.datasets,
+                                                               chunk_images=args.chunk_images))):
+            def chunks(variant=variant, train=train):
+                for d in args.datasets:
+                    for i in range(0, train[d].size, args.chunk_images):
+                        yield variant.tokens(d, train[d][i:i + args.chunk_images])
+            by_centre[label] = dead_at_init(chunks(), reader.d_model, settings, args.seed)
+        out["dead_at_init_by_centre"] = by_centre
         out.update({"encoder": enc, "d_model": reader.d_model, "scale": reader.stats["scale"]})
         (args.out / f"{enc}.json").write_text(json.dumps(out, indent=1))
         print(f"{enc}: gamma {out['gamma']:.3f}, participation ratio {out['participation_ratio']:.1f}, "
-              f"effective rank {out['effective_rank']:.1f}, median distance {out['median_distance_in_spread']:.3f}, "
-              f"dead at init {out['dead_at_init']}", flush=True)
+              f"effective rank {out['effective_rank']:.1f} (eigenvalues {out['effective_rank_eigen']:.1f}), "
+              f"mean/median {out['mean_median']}, median distance {out['median_distance_in_spread']:.3f}, "
+              f"dead at init by centre {by_centre}", flush=True)
 
 
 if __name__ == "__main__":
