@@ -32,9 +32,29 @@ from medinterp.runinfo import write_config
 REPO = Path(__file__).resolve().parents[1]
 
 
+def merged_root(encoder: str, harvests: list[Path], datasets: list[str], merge_dir: Path) -> Path:
+    """A folder ``<merge_dir>/<encoder>`` with one link per dataset to the first harvest root that holds it, so the
+    reader sees one root. Exits naming the dataset if no root holds it."""
+    out = merge_dir / encoder
+    out.mkdir(parents=True, exist_ok=True)
+    for d in datasets:
+        hits = [h / encoder / d for h in harvests if (h / encoder / d / "tokens.npy").exists()]
+        if not hits:
+            sys.exit(f"{encoder}/{d}: tokens.npy in none of {[str(h) for h in harvests]}")
+        link = out / d
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(hits[0].resolve(), target_is_directory=True)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--harvest", type=Path, help="root holding <encoder>/<dataset>/tokens.npy")
+    ap.add_argument("--harvest", type=Path, action="append", default=[],
+                    help="root holding <encoder>/<dataset>/tokens.npy; repeat when the datasets of one encoder sit "
+                         "in several run outputs")
+    ap.add_argument("--merge-dir", type=Path, default=Path("/tmp/medinterp_merged"),
+                    help="where the per-encoder folders of links are made")
     ap.add_argument("--harvest-for", action="append", default=[], help="<encoder>=<root of <dataset>/tokens.npy>")
     ap.add_argument("--encoders", nargs="+", required=True)
     ap.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS)
@@ -48,7 +68,8 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
-    roots = {e: (args.harvest / e if args.harvest else None) for e in args.encoders}
+    roots = {e: (merged_root(e, args.harvest, args.datasets, args.merge_dir) if args.harvest else None)
+             for e in args.encoders}
     for value in args.harvest_for:
         enc, _, root = value.partition("=")
         roots[enc] = Path(root)
