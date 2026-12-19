@@ -181,6 +181,26 @@ def test_train_run_pause_resume_matches_uninterrupted(tmp_path):
     assert again.status == "skipped"
 
 
+def test_paused_run_continues_from_a_read_only_earlier_output(tmp_path):
+    from medinterp.sweep import copy_unfinished_runs
+    data, rows, quiet = _data(), {"a": np.arange(400), "b": np.arange(300)}, lambda *_: None
+    earlier, out = tmp_path / "earlier", tmp_path / "out"
+    train_run(_row(), data, rows, tmp_path / "full", "cpu", time.time() + 3600, quiet, state_every=10)
+    train_run(_row(), data, rows, earlier, "cpu", 0.0, quiet, state_every=10)
+    train_run(_row(run_id="finished"), data, rows, earlier, "cpu", time.time() + 3600, quiet, state_every=10)
+    for f in (earlier / "toy_i0_b0").iterdir():
+        f.chmod(0o444)
+    assert copy_unfinished_runs([earlier], out, ["toy_i0_b0", "finished", "never_started"]) == ["toy_i0_b0"]
+    assert copy_unfinished_runs([earlier], out, ["toy_i0_b0"]) == []     # an existing copy is not overwritten
+    messages = []
+    assert train_run(_row(), data, rows, out, "cpu", time.time() + 3600, messages.append, 10).status == "done"
+    assert "resumed at step 1" in messages
+    a, b = (TopKSAE.from_checkpoint(root / "toy_i0_b0/step_40") for root in (tmp_path / "full", out))
+    assert torch.equal(a.W_dec, b.W_dec) and torch.equal(a.W_enc, b.W_enc)
+    with pytest.raises(FileNotFoundError):
+        copy_unfinished_runs([tmp_path / "missing"], out, ["toy_i0_b0"])
+
+
 def test_frozen_decoder_run_keeps_its_decoder(tmp_path):
     from medinterp.dictionaries.baselines import isotropic_directions
     row = _row(decoder="frozen_isotropic", run_id="toy_frozen", checkpoints="40")

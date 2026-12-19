@@ -20,6 +20,7 @@ import itertools
 import json
 import math
 import os
+import shutil
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -388,6 +389,33 @@ def train_run(row, data: dict[str, np.ndarray], train_rows: dict[str, np.ndarray
                                                "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S")}))
     state_path.unlink(missing_ok=True)
     return RunResult(row["run_id"], "done", trainer.step, time.time() - t0)
+
+
+def copy_unfinished_runs(sources: Iterable[Path], out_root: Path, run_ids: Iterable[str]) -> list[str]:
+    """Copy the folders of paused runs (those with a ``state.pt``) from earlier outputs into ``out_root``.
+
+    ``train_run`` then continues each one from its saved step. Only ``run_ids`` are looked for, and a run that already
+    has a folder in ``out_root`` is left as it is. File contents are copied without their permissions, because an
+    earlier Kaggle output is mounted read-only and training writes into the copy. Returns the ids copied.
+    Raises FileNotFoundError if a source folder is missing.
+    """
+    sources = [Path(s) for s in sources]
+    for source in sources:
+        if not source.is_dir():
+            raise FileNotFoundError(f"no folder of earlier runs at {source}")
+    copied = []
+    for run_id in run_ids:
+        target = Path(out_root) / run_id
+        source = next((s / run_id for s in sources if (s / run_id / "state.pt").exists()), None)
+        if source is None or target.exists():
+            continue
+        for f in sorted(source.rglob("*")):
+            if f.is_file():
+                destination = target / f.relative_to(source)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, destination)
+        copied.append(run_id)
+    return copied
 
 
 def run_dir_checkpoint(out_root: Path, run_id: str, step: int) -> Path:

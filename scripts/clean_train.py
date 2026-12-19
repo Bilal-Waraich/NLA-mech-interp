@@ -12,6 +12,9 @@ saves its state, ``<out>/STATE.json`` gets ``{"finished": false, ...}`` and the 
 Harvest roots: ``--harvest`` (repeatable) holds ``<encoder>/<dataset>/tokens.npy``; the datasets of one encoder may sit
 in different roots. ``--harvest-for <encoder>=<root>`` names a root of ``<dataset>/tokens.npy`` directly.
 
+``--resume-from`` names the ``runs`` folder of an earlier Kaggle run; the listed rows that were paused there continue
+from their saved step.
+
 Run (Kaggle T4 x2):
   python scripts/clean_train.py --rows 0:116 --devices cuda:0,cuda:1 --harvest <root> --ids-dir <ids> \
     --label-dir <labels> --split <v1.csv> --out /kaggle/working/runs --time-budget-hours 11
@@ -38,7 +41,7 @@ from medinterp.data.harvest_reader import HarvestActivations, merged_root
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids
 from medinterp.data.splits import split_masks
 from medinterp.runinfo import git_revision, package_versions, sha256_file
-from medinterp.sweep import parse_rows, train_run
+from medinterp.sweep import copy_unfinished_runs, parse_rows, train_run
 
 REPO = Path(__file__).resolve().parents[1]
 CHUNK_IMAGES = 512
@@ -72,7 +75,13 @@ def main() -> None:
     ap.add_argument("--time-budget-hours", type=float, default=10.0)
     ap.add_argument("--state-every", type=int, default=2_000)
     ap.add_argument("--state-file", default="STATE.json")
+    ap.add_argument("--resume-from", type=Path, action="append", default=[],
+                    help="run folder root of an earlier run whose paused rows are continued")
     args = ap.parse_args()
+    if args.resume_from:    # done once, before any child process starts
+        table = pd.read_csv(args.config)
+        run_ids = [table.loc[r, "run_id"] for r in parse_rows(args.rows, len(table))]
+        print(f"continuing paused runs: {copy_unfinished_runs(args.resume_from, args.out, run_ids)}", flush=True)
     if args.devices:
         return run_parallel(args)
 
