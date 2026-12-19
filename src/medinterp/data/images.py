@@ -64,6 +64,10 @@ class Header:
     age: str | None = None
 
 
+class UnreadableAtSourceError(ImageReadError):
+    """The stored file itself is damaged: separate downloads gave the same undecodable bytes."""
+
+
 def read_header(path: Path, image_id: str = "") -> Header:
     """Image size and DICOM fields, without decoding pixels.
 

@@ -11,6 +11,9 @@ Every image is decoded once (``images.decode_clean``) and every encoder gets the
 CheXpert comes from Redivis (``--source chexpert=redivis``; needs ``REDIVIS_API_TOKEN``, so the run is started from
 the Kaggle editor). In the core list, CheXpert images missing on Redivis are read from ``--chexpert-fallback`` (as in
 the UMedPT harvest); in an extension shard they are left out of the shard and listed in ``<out>/<shard>.sources.json``.
+A download that cannot be decoded is fetched again; an extension image whose file is damaged on Redivis itself is also
+left out and listed there (``unreadable``), and removed from ``<shard>.ids.csv`` when the shard is finished, so that line
+``i`` of that list is always the image at position ``i`` of the arrays.
 NIH images are found under ``--source nih=<mount>`` (``images_NNN/images/<name>``).
 
 Resumable; stops inside ``--time-budget-hours`` with ``STATE.json`` ``{"finished": false}`` and exit 0.
@@ -38,7 +41,7 @@ import torch
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids, source_path
 from medinterp.data.images import VIEWS, decode_clean
 from medinterp.data.redivis_source import (PrefetchedFiles, chexpert_key, list_png_files, open_png_table,
-                                           redivis_fetcher)
+                                           read_with_refetch, redivis_fetcher)
 from medinterp.encoders.zoo import build_encoder
 from medinterp.harvest_multi import harvest_multi
 from medinterp.runinfo import write_config
@@ -175,7 +178,7 @@ def main() -> None:
             image_id = f"{name}/{row}"
             if prefetch is not None and names[row] is not None:
                 try:
-                    return decode_clean(prefetch.get(row), image_id)
+                    return read_with_refetch(prefetch, row, lambda path: decode_clean(path, image_id))
                 finally:
                     prefetch.release(row)
             if source == "nih":
@@ -186,10 +189,18 @@ def main() -> None:
         try:
             done = harvest_multi(encoders, np.arange(n), load, args.out, name, view=args.view,
                                  batch_size=args.batch_size, device=args.device, deadline=deadline,
+                                 drop_unreadable=args.extension_list is not None,
                                  log=lambda m: print(m, flush=True))
         finally:
             if prefetch is not None:
                 prefetch.close()
+        unreadable = json.loads((args.out / f"{name}.progress.json").read_text()).get("unreadable", []) if done else []
+        if unreadable:
+            sources_path = args.out / f"{name}.sources.json"
+            record = json.loads(sources_path.read_text()) if sources_path.exists() else {}
+            record["unreadable"] = [table["path"].iloc[row] for row in unreadable]
+            sources_path.write_text(json.dumps(record, indent=1))
+            table.iloc[:n].drop(index=unreadable)[["image_id", "path"]].to_csv(args.out / f"{name}.ids.csv", index=False)
         finished &= done
         if not done:
             break

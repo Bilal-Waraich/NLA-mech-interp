@@ -13,8 +13,8 @@ from PIL import Image
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
-from medinterp.data.images import decode_clean  # noqa: E402
-from medinterp.data.redivis_source import PrefetchedFiles, chexpert_key  # noqa: E402
+from medinterp.data.images import ImageReadError, UnreadableAtSourceError, decode_clean  # noqa: E402
+from medinterp.data.redivis_source import PrefetchedFiles, chexpert_key, read_with_refetch  # noqa: E402
 
 IDS, LABELS = REPO / "data/harvest_ids", REPO / "data/labels"
 
@@ -59,6 +59,32 @@ def test_prefetch_failure_names_the_file(tmp_path):
     files.get(0)
     with pytest.raises(OSError, match="b.png"):
         files.get(1)
+    files.close()
+
+
+@pytest.mark.parametrize("damage, outcome", [("once", None), ("always_same", UnreadableAtSourceError),
+                                             ("always_different", ImageReadError)])
+def test_undecodable_download_is_fetched_again(tmp_path, damage, outcome):
+    pixels = np.random.default_rng(0).integers(0, 256, size=(300, 240), dtype=np.uint8)
+    Image.fromarray(pixels).save(tmp_path / "good.png")
+    good, calls = (tmp_path / "good.png").read_bytes(), []
+
+    def fetch(name: str, dest: Path) -> None:
+        calls.append(name)
+        if damage == "once" and len(calls) > 1:
+            dest.write_bytes(good)
+            return
+        start = 20_000 + (1_000 * len(calls) if damage == "always_different" else 0)
+        dest.write_bytes(good[:start] + bytes(4096) + good[start + 4096:])      # a lost block, as in shard chexpert-5
+
+    files = PrefetchedFiles(["a.png"], fetch, tmp_path / "scratch")
+    if outcome is None:
+        assert read_with_refetch(files, 0, decode_clean).shape == pixels.shape
+    else:
+        with pytest.raises(ImageReadError) as caught:
+            read_with_refetch(files, 0, decode_clean)
+        assert type(caught.value) is outcome
+    assert len(calls) == (4 if damage == "always_different" else 2)
     files.close()
 
 

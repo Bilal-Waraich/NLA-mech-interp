@@ -14,16 +14,21 @@ The Redivis client is imported only when a table is opened, so the rest of the p
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypeVar
+
+from medinterp.data.images import ImageReadError, UnreadableAtSourceError
 
 ORGANIZATION = "aimi"
 DATASET = "chexpert_plus:5yyj:v1_0"
 PNG_TABLE = "png_train:s6cj"
+
+T = TypeVar("T")
 
 _KEY = re.compile(r"(patient\d+/study\d+/view\d+_[a-z]+)(?:\.\w+)?$")
 
@@ -109,6 +114,14 @@ class PrefetchedFiles:
             raise OSError(f"download of {self.names[i]} failed: {exc}") from exc
         return self._dest(i)
 
+    def refetch(self, i: int) -> Path:
+        """Download position ``i`` again over its local copy. Raises OSError naming the file if that fails."""
+        try:
+            self.fetch(self.names[i], self._dest(i))
+        except Exception as exc:
+            raise OSError(f"download of {self.names[i]} failed: {exc}") from exc
+        return self._dest(i)
+
     def release(self, i: int) -> None:
         self.futures.pop(i, None)
         self._dest(i).unlink(missing_ok=True)
@@ -117,3 +130,32 @@ class PrefetchedFiles:
         """Stop the downloads and delete every fetched file."""
         self.pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(self.scratch, ignore_errors=True)
+
+
+def read_with_refetch(files: PrefetchedFiles, i: int, decode: Callable[[Path], T], attempts: int = 4) -> T:
+    """``decode`` of the file at position ``i``, downloading it again if it cannot be decoded.
+
+    The Redivis stream checks no checksum, so a damaged download only shows up when the image is decoded. Damage in
+    transit differs between downloads, whereas a file damaged at the source gives the same bytes every time; the
+    digests of the failed downloads tell the two apart.
+
+    Raises:
+        UnreadableAtSourceError: two downloads gave identical undecodable bytes.
+        ImageReadError: ``attempts`` downloads were all undecodable and all different (a transfer problem).
+        OSError: a download failed.
+    """
+    path = files.get(i)
+    digests: set[str] = set()
+    for attempt in range(attempts):
+        if attempt:
+            path = files.refetch(i)
+        try:
+            return decode(path)
+        except ImageReadError as exc:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest in digests:
+                raise UnreadableAtSourceError(f"{files.names[i]} is damaged at the source (sha256 {digest}): "
+                                              f"{exc}") from exc
+            digests.add(digest)
+            error = exc
+    raise ImageReadError(f"{files.names[i]}: {attempts} different undecodable downloads: {error}") from error
