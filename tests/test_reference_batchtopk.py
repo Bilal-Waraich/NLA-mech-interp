@@ -22,6 +22,11 @@ docs/framing.md section 10 and docs/thesis-audit/thesis-archive-audit.md; all of
     before the projection (reference: after);
   - encoder initialised at 0.1 times the unit decoder; b_dec starts at zero (reference: geometric median);
   - per-token top-k at inference (reference: a global threshold estimated during training).
+
+These are the trainer defaults (the thesis recipe). The recipe ``ref`` (``medinterp.dictionaries.recipes``, used for the
+clean harvest since 2026-12-21) removes the L1 term, normalises the auxiliary loss by the residual's variance, drops
+its min(n_dead / k_aux, 1) factor, renormalises after the step, clips after the projection and starts the encoder at
+unit rows; tests/test_recipes.py covers those options.
 """
 from __future__ import annotations
 

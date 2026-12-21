@@ -10,7 +10,8 @@ saves its state, ``<out>/STATE.json`` gets ``{"finished": false, ...}`` and the 
 ``--devices cuda:0,cuda:1`` splits the unfinished rows between one child process per device (balanced by run units).
 
 Harvest roots: ``--harvest`` (repeatable) holds ``<encoder>/<dataset>/tokens.npy``; the datasets of one encoder may sit
-in different roots. ``--harvest-for <encoder>=<root>`` names a root of ``<dataset>/tokens.npy`` directly.
+in different roots. ``--harvest-for <encoder>=<root>`` names a root of ``<dataset>/tokens.npy`` directly; given more
+than once for an encoder, each dataset is read from the first of its roots that holds it.
 
 ``--resume-from`` names the ``runs`` folder of an earlier Kaggle run; the listed rows that were paused there continue
 from their saved step.
@@ -37,7 +38,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from medinterp.data.harvest_reader import HarvestActivations, merged_root
+from medinterp.data.harvest_reader import HarvestActivations, merged_dataset_roots, merged_root
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids
 from medinterp.data.splits import split_masks
 from medinterp.runinfo import git_revision, package_versions, sha256_file
@@ -105,7 +106,10 @@ def main() -> None:
         f"budget {args.time_budget_hours} h")
     state = {"finished": True, "rows": args.rows, "done": [], "paused": None}
     if todo:
-        explicit = dict(v.split("=", 1) for v in args.harvest_for)
+        explicit: dict[str, list[Path]] = {}
+        for v in args.harvest_for:
+            enc, root = v.split("=", 1)
+            explicit.setdefault(enc, []).append(Path(root))
         manifests = manifests_from_ids(read_harvest_ids(args.ids_dir), args.label_dir)
         masks = split_masks(pd.read_csv(args.split, dtype=str), {d: manifests[d] for d in args.datasets})
         base_info = {"split_sha256": sha256_file(args.split), "git_revision": git_revision(REPO),
@@ -116,8 +120,12 @@ def main() -> None:
             key = (row.encoder, row.normalisation)
             if key != loaded_key:
                 data = None     # free the previous group's tokens before reading the next
-                root = (Path(explicit[row.encoder]) if row.encoder in explicit
-                        else merged_root(row.encoder, args.harvest, args.datasets, args.merge_dir))
+                if row.encoder not in explicit:
+                    root = merged_root(row.encoder, args.harvest, args.datasets, args.merge_dir)
+                elif len(explicit[row.encoder]) == 1:
+                    root = explicit[row.encoder][0]
+                else:
+                    root = merged_dataset_roots(row.encoder, explicit[row.encoder], args.datasets, args.merge_dir)
                 log(f"reading {row.encoder} ({row.normalisation}) from {root}")
                 reader = HarvestActivations(root, masks, row.normalisation, datasets=args.datasets)
                 data = train_tokens(reader, masks, args.datasets)

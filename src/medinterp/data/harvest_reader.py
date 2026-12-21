@@ -177,12 +177,18 @@ class HarvestActivations:
 def merged_root(encoder: str, harvests: list[Path], datasets: list[str], merge_dir: Path) -> Path:
     """A folder ``<merge_dir>/<encoder>`` with one link per dataset to the first harvest root that holds it, so the
     reader sees one root. Raises FileNotFoundError naming the dataset if no root holds it."""
-    out = merge_dir / encoder
+    return merged_dataset_roots(encoder, [Path(h) / encoder for h in harvests], datasets, merge_dir)
+
+
+def merged_dataset_roots(name: str, roots: list[Path], datasets: list[str], merge_dir: Path) -> Path:
+    """Like ``merged_root`` for roots that hold ``<dataset>/tokens.npy`` directly (a single-encoder harvest whose
+    datasets were written by separate runs). Raises FileNotFoundError naming the dataset if no root holds it."""
+    out = merge_dir / name
     out.mkdir(parents=True, exist_ok=True)
     for d in datasets:
-        hits = [h / encoder / d for h in harvests if (h / encoder / d / "tokens.npy").exists()]
+        hits = [Path(r) / d for r in roots if (Path(r) / d / "tokens.npy").exists()]
         if not hits:
-            raise FileNotFoundError(f"{encoder}/{d}: tokens.npy in none of {[str(h) for h in harvests]}")
+            raise FileNotFoundError(f"{name}/{d}: tokens.npy in none of {[str(r) for r in roots]}")
         link = out / d
         if link.is_symlink() or link.exists():
             link.unlink()

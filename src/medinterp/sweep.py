@@ -32,6 +32,7 @@ import torch
 from safetensors.torch import save_file
 
 from .dictionaries.sae import TopKSAE
+from .dictionaries.recipes import recipe_overrides
 from .dictionaries.train import BatchTopKTrainer, TrainConfig
 
 SWEEP_COLUMNS = ["row", "phase", "setting", "run_id", "decoder", "d_sae", "k", "steps", "init_seed",
@@ -316,8 +317,15 @@ def save_dictionary(sae: TopKSAE, out: Path, cfg_dict: dict) -> None:
     tmp.rename(out)
 
 
+def row_recipe(row) -> str:
+    """The row's training recipe (``medinterp.dictionaries.recipes``); tables without the column are the thesis's."""
+    value = row.get("recipe") if hasattr(row, "get") else None
+    return "thesis" if value is None or (isinstance(value, float) and math.isnan(value)) else str(value)
+
+
 def train_config(row) -> TrainConfig:
-    return TrainConfig(d_sae=int(row["d_sae"]), k=int(row["k"]), steps=int(row["steps"]),
+    return TrainConfig(**recipe_overrides(row_recipe(row), int(row["d_sae"])),
+                       d_sae=int(row["d_sae"]), k=int(row["k"]), steps=int(row["steps"]),
                        seed=int(row["init_seed"]), init_seed=int(row["init_seed"]),
                        data_seed=int(row["data_seed"]), sampling=str(row["sampling"]),
                        l1_coeff=float(row["l1_coeff"]), checkpoint_steps=checkpoint_steps(row),
@@ -420,6 +428,17 @@ def copy_unfinished_runs(sources: Iterable[Path], out_root: Path, run_ids: Itera
 
 def run_dir_checkpoint(out_root: Path, run_id: str, step: int) -> Path:
     return Path(out_root) / run_id / f"step_{step}"
+
+
+def find_run(roots: Iterable[Path], run_id: str) -> Path | None:
+    """The finished run folder ``run_id`` under any of ``roots`` (searched one level deep as well), or None.
+
+    Kaggle mounts an earlier run's output either as the run folder itself or one level up, so both are searched."""
+    for r in roots:
+        for cand in (Path(r) / run_id, *Path(r).glob(f"*/{run_id}")):
+            if (cand / "DONE.json").exists():
+                return cand
+    return None
 
 
 # ---------------------------------------------------------------- evaluation helpers

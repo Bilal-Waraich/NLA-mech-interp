@@ -142,3 +142,19 @@ def test_whitened_gives_identity_covariance_on_train_tokens(tmp_path):
     # Whitening uses the second moment about the balanced centre, so that moment is the identity.
     second = train.T @ train / train.shape[0]
     assert torch.allclose(second, torch.eye(8, dtype=torch.float64), atol=1e-3)
+
+
+def test_dataset_roots_written_by_separate_runs_read_as_one_harvest(tmp_path):
+    from medinterp.data.harvest_reader import merged_dataset_roots
+    (tmp_path / "full").mkdir()
+    splits = _harvest(tmp_path / "full")
+    for name, run in (("a", "run1"), ("b", "run2")):
+        (tmp_path / run).mkdir()
+        (tmp_path / run / name).symlink_to(tmp_path / "full" / name, target_is_directory=True)
+    root = merged_dataset_roots("enc", [tmp_path / "run1", tmp_path / "run2"], ["a", "b"], tmp_path / "merge")
+    merged = HarvestActivations(root, splits, "balanced_global", datasets=["a", "b"])
+    direct = HarvestActivations(tmp_path / "full", splits, "balanced_global", datasets=["a", "b"])
+    for name in ("a", "b"):
+        assert torch.equal(_all(merged, name), _all(direct, name))
+    with pytest.raises(FileNotFoundError, match="enc2/b"):
+        merged_dataset_roots("enc2", [tmp_path / "run1"], ["a", "b"], tmp_path / "merge")

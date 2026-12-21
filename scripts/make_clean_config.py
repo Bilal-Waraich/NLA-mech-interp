@@ -1,6 +1,7 @@
 """Write the clean-harvest run table ``configs/clean_v1.csv`` (``medinterp.clean``; build spec WP2b).
 
-Existing rows keep their row numbers: a table whose rows differ from the regenerated ones is refused. With
+Existing rows keep their row numbers: newly defined rows are appended, and a table whose rows differ from the
+regenerated ones is refused, as is adding newly defined rows once ReLU+L1 rows are in the table. With
 ``--relu <dir>``, the ReLU+L1 rows of every encoder that has ``<dir>/<encoder>/relu_coefficients.json`` (written by
 ``clean_relu_calibration.py``) are appended after the existing rows, once per encoder.
 
@@ -34,10 +35,12 @@ def main() -> None:
     if args.out.exists():
         old = pd.read_csv(args.out)
         base = old[old.phase != "c-relu"]
-        if len(base) != len(table) or not base[["row", "run_id"]].reset_index(drop=True).equals(
-                table[["row", "run_id"]]):
+        if not base[["row", "run_id"]].reset_index(drop=True).equals(table.loc[:len(base) - 1, ["row", "run_id"]]):
             sys.exit(f"{args.out} has rows that the regenerated table does not keep; refusing to overwrite")
-        table = old
+        if len(base) == len(table):
+            table = old
+        elif len(old) != len(base):
+            sys.exit(f"{args.out} already has ReLU+L1 rows; new rows would change their numbers")
     if args.relu:
         have = set(table[table.phase == "c-relu"].encoder)
         for f in sorted(args.relu.glob("*/relu_coefficients.json")):

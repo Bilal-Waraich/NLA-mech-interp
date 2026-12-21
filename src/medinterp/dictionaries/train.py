@@ -8,8 +8,11 @@ to an equal number of tokens per dataset. Differences from the thesis run: fp32 
 explicit seeds, and b_dec initialised to zero (the data are per-dataset centred).
 
 The L1 term is not part of standard TopK / BatchTopK training (Gao et al. 2024, Bussmann et al. 2024);
-it is kept to stay on the thesis recipe. This and the other differences from the reference
-implementation are listed in docs/framing.md section 10 and checked in tests/test_reference_batchtopk.py.
+the defaults keep it so that Stage 0 and the development study stay on the thesis recipe. This and the other
+differences from the reference implementations are listed in docs/framing.md section 10 and checked in
+tests/test_reference_batchtopk.py. The recipe options at the end of ``TrainConfig`` (main_loss, aux_loss,
+decoder_renorm, clip_after_projection, encoder_init_norm, dead_tokens, max_grad_norm = None) remove them; the named
+sets are in ``medinterp.dictionaries.recipes`` (the clean harvest uses ``ref`` and its variants since 2026-12-21).
 
 Options added for the protocol (all default to the behaviour above, which tests/_legacy_train.py freezes):
   init_seed / data_seed   separate seeds for the initial weights and for the batch order
@@ -54,7 +57,7 @@ class TrainConfig:
     l1_coeff: float = 2e-4
     aux_penalty: float = 1 / 32
     n_batches_to_dead: int = 25
-    max_grad_norm: float = 1.0
+    max_grad_norm: float | None = 1.0      # None: no clipping
     seed: int = 0
     log_every: int = 1000
     # None means "use seed", which keeps old configs and old results valid.
@@ -65,6 +68,15 @@ class TrainConfig:
     architecture: str = "batchtopk"
     l1_warmup_fraction: float = 0.0
     matryoshka_fractions: tuple[float, ...] = (1 / 16, 1 / 8, 1 / 4, 1 / 2, 1.0)
+    # Recipe options (2026-12-21, docs/literature/sae-l1-and-input-scale-review-2026-12-21.md). The defaults are the
+    # thesis recipe; ``medinterp.dictionaries.recipes`` holds the named sets used for the clean harvest.
+    main_loss: str = "mse"                 # "mse", or "nmse": divided by one data variance (OpenAI's TopK code)
+    aux_loss: str = "thesis"               # "thesis" (scaled by min(n_dead / k_aux, 1)) or "normalised" (by the
+                                           # residual's variance, as in the OpenAI and dictionary_learning code)
+    decoder_renorm: str = "before_step"    # "before_step" (thesis, OpenAI) or "after_step" (dictionary_learning)
+    clip_after_projection: bool = False    # dictionary_learning clips after the decoder-gradient projection
+    encoder_init_norm: float = 0.1         # row norm of the initial encoder (= decoder^T); 1.0 in dictionary_learning
+    dead_tokens: int | None = None         # dead after this many tokens without firing; None: n_batches_to_dead
 
     @property
     def resolved_init_seed(self) -> int:
@@ -83,6 +95,40 @@ def _lr_factor(step: int, cfg: TrainConfig) -> float:
 
 
 ARCHITECTURES = ("batchtopk", "matryoshka", "relu_l1")
+MAIN_LOSSES = ("mse", "nmse")
+AUX_LOSSES = ("thesis", "normalised")
+DECODER_RENORMS = ("before_step", "after_step")
+# Rows per dataset used to fix the main loss's data variance under "nmse"; spread evenly, no random numbers drawn.
+VARIANCE_SAMPLE_PER_DATASET = 16_384
+
+
+def normalised_aux(recon: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    """Squared error of ``recon`` against ``residual``, divided by the residual's squared deviation from its batch
+    mean: the share of the residual's variance left unexplained (OpenAI's AuxK normalisation). 0 for a perfect
+    reconstruction, 1 for predicting the batch mean; unchanged when both are scaled by the same factor. A residual
+    without variance gives 0 rather than NaN."""
+    denom = (residual - residual.mean(0, keepdim=True)).pow(2).mean()
+    error = (recon - residual).pow(2).mean()
+    # torch.where keeps the shape fixed (see the MPS note in the training loop) and avoids inf from a zero variance.
+    return torch.where(denom > 0, error / denom.clamp_min(torch.finfo(denom.dtype).tiny), torch.zeros_like(error))
+
+
+def data_variance(data: dict[str, np.ndarray], train_rows: dict[str, np.ndarray] | None) -> float:
+    """Mean squared deviation of the tokens from their per-dimension mean, over an evenly spaced sample of the
+    allowed rows of each dataset (equal count per dataset, like the batches). The constant OpenAI's TopK code divides
+    the reconstruction loss by. Raises ValueError if the variance is not positive.
+    Complexity: O(n_datasets * VARIANCE_SAMPLE_PER_DATASET * d_model).
+    """
+    parts = []
+    for name, arr in data.items():
+        rows = np.arange(len(arr)) if train_rows is None else np.asarray(train_rows[name], dtype=np.int64)
+        take = rows[np.linspace(0, len(rows) - 1, min(len(rows), VARIANCE_SAMPLE_PER_DATASET)).astype(np.int64)]
+        parts.append(np.asarray(arr[np.sort(take)], dtype=np.float64))
+    x = np.concatenate(parts)
+    var = float(((x - x.mean(0)) ** 2).mean())
+    if not var > 0:
+        raise ValueError(f"data variance must be positive, got {var}")
+    return var
 
 
 def matryoshka_prefixes(d_sae: int, fractions: tuple[float, ...]) -> tuple[int, ...]:
@@ -170,6 +216,10 @@ class BatchTopKTrainer:
                  fixed_decoder: torch.Tensor | None = None) -> None:
         if cfg.architecture not in ARCHITECTURES:
             raise ValueError(f"architecture must be one of {ARCHITECTURES}, got {cfg.architecture!r}")
+        for value, allowed, name in ((cfg.main_loss, MAIN_LOSSES, "main_loss"), (cfg.aux_loss, AUX_LOSSES, "aux_loss"),
+                                     (cfg.decoder_renorm, DECODER_RENORMS, "decoder_renorm")):
+            if value not in allowed:
+                raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
         # Checked before any random number is drawn, so a bad config fails without side effects.
         self.prefixes = (matryoshka_prefixes(cfg.d_sae, cfg.matryoshka_fractions)
                          if cfg.architecture == "matryoshka" else (cfg.d_sae,))
@@ -179,20 +229,29 @@ class BatchTopKTrainer:
         self.sampler = _BatchSampler(data, cfg, train_rows)
         dev = torch.device(device)
         self.device = dev
+        self.main_scale = data_variance(data, train_rows) if cfg.main_loss == "nmse" else 1.0
+        batch_tokens = cfg.batch_per_dataset * len(data)
+        self.dead_after = (math.ceil(cfg.dead_tokens / batch_tokens) if cfg.dead_tokens is not None
+                           else cfg.n_batches_to_dead)
 
         if fixed_decoder is None:
             # Thesis initialisation: kaiming-uniform W_enc, W_dec = row-normalised W_enc^T * 0.1, W_enc = W_dec^T.
             W_enc = torch.empty(cfg.d_model, cfg.d_sae)
             torch.nn.init.kaiming_uniform_(W_enc)
             W_dec = W_enc.T.clone()
-            W_dec = W_dec / W_dec.norm(dim=-1, keepdim=True) * 0.1
+            W_dec = W_dec / W_dec.norm(dim=-1, keepdim=True) * cfg.encoder_init_norm
         else:
             if tuple(fixed_decoder.shape) != (cfg.d_sae, cfg.d_model):
                 raise ValueError(f"fixed_decoder has shape {tuple(fixed_decoder.shape)}, "
                                  f"expected {(cfg.d_sae, cfg.d_model)}")
             W_dec = fixed_decoder.float() / fixed_decoder.float().norm(dim=-1, keepdim=True)
+        W_enc_init = W_dec.T.clone().contiguous()
+        if fixed_decoder is None and cfg.decoder_renorm == "after_step":
+            # The decoder starts on the unit sphere, since it is renormalised only after each step; the encoder
+            # keeps the scaled copy.
+            W_dec = W_dec / W_dec.norm(dim=-1, keepdim=True)
         self.params = {
-            "W_enc": torch.nn.Parameter(W_dec.T.clone().contiguous().to(dev)),
+            "W_enc": torch.nn.Parameter(W_enc_init.to(dev)),
             "W_dec": torch.nn.Parameter(W_dec.clone().to(dev), requires_grad=fixed_decoder is None),
             "b_enc": torch.nn.Parameter(torch.zeros(cfg.d_sae, device=dev)),
             "b_dec": torch.nn.Parameter(torch.zeros(cfg.d_model, device=dev)),
@@ -231,7 +290,7 @@ class BatchTopKTrainer:
                 partial, l2_sum, lo = params["b_dec"].expand_as(x), torch.zeros((), device=dev), 0
                 for hi in self.prefixes:
                     partial = partial + z[:, lo:hi] @ params["W_dec"][lo:hi]
-                    l2_sum = l2_sum + (partial - x).pow(2).mean()
+                    l2_sum = l2_sum + (partial - x).pow(2).mean() / self.main_scale
                     lo = hi
                 x_hat = partial
             else:
@@ -243,12 +302,12 @@ class BatchTopKTrainer:
             with torch.no_grad():
                 fired = z.sum(0) > 0
                 self.inactive = torch.where(fired, torch.zeros_like(self.inactive), self.inactive + 1)
-            l2 = (x_hat - x).pow(2).mean()
+            l2 = (x_hat - x).pow(2).mean() / self.main_scale
             warm = cfg.l1_warmup_fraction * cfg.steps
             l1_scale = min(1.0, step / warm) if warm > 0 else 1.0
             l1 = cfg.l1_coeff * l1_scale * z.abs().sum(-1).mean()
             aux = torch.zeros((), device=dev)
-            dead = self.inactive >= cfg.n_batches_to_dead
+            dead = self.inactive >= self.dead_after
             n_dead = int(dead.sum())
             if n_dead > 0 and cfg.architecture != "relu_l1":
                 k_aux = cfg.d_model // 2
@@ -258,22 +317,33 @@ class BatchTopKTrainer:
                 pre_dead = pre * dead.to(pre.dtype)
                 t = torch.topk(pre_dead, k_aux, dim=-1)
                 z_aux = torch.zeros_like(pre_dead).scatter(-1, t.indices, t.values)
-                aux = cfg.aux_penalty * scale * (z_aux @ params["W_dec"] - (x - x_hat).detach()).pow(2).mean()
+                residual = (x - x_hat).detach()
+                if cfg.aux_loss == "normalised":
+                    aux = cfg.aux_penalty * normalised_aux(z_aux @ params["W_dec"], residual)
+                else:
+                    aux = cfg.aux_penalty * scale * (z_aux @ params["W_dec"] - residual).pow(2).mean()
             # For Matryoshka the full-dictionary term is the last prefix, so l2_sum already contains l2.
             loss = (l2_sum if cfg.architecture == "matryoshka" else l2) + l1 + aux
 
             self.opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.trainable, cfg.max_grad_norm)
+            if cfg.max_grad_norm is not None and not cfg.clip_after_projection:
+                torch.nn.utils.clip_grad_norm_(self.trainable, cfg.max_grad_norm)
             if not self.frozen_decoder:
                 with torch.no_grad():  # keep decoder rows on the unit sphere
                     Wd = params["W_dec"]
                     Wn = Wd / Wd.norm(dim=-1, keepdim=True)
                     Wd.grad -= (Wd.grad * Wn).sum(-1, keepdim=True) * Wn
-                    Wd.copy_(Wn)
+                    if cfg.decoder_renorm == "before_step":
+                        Wd.copy_(Wn)
+            if cfg.max_grad_norm is not None and cfg.clip_after_projection:
+                torch.nn.utils.clip_grad_norm_(self.trainable, cfg.max_grad_norm)
             for g in self.opt.param_groups:
                 g["lr"] = cfg.lr * _lr_factor(step, cfg)
             self.opt.step()
+            if not self.frozen_decoder and cfg.decoder_renorm == "after_step":
+                with torch.no_grad():
+                    params["W_dec"].div_(params["W_dec"].norm(dim=-1, keepdim=True))
             self.step = step
 
             if step % cfg.log_every == 0 or step == 1:

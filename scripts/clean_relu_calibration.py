@@ -1,4 +1,4 @@
-"""Read the ReLU+L1 calibration of the clean-harvest SAEs (``c-rcal`` rows of ``configs/clean_v1.csv``; protocol
+"""Read the ReLU+L1 calibration of the clean-harvest SAEs (``c-rcal2`` rows of ``configs/clean_v1.csv``; protocol
 section 5, "Phase 3", applied per encoder by the symmetry rule of section 6).
 
 For every encoder whose calibration runs have all finished, the final checkpoint of each run encodes the encoder's
@@ -28,18 +28,9 @@ from medinterp.data.harvest_reader import HarvestActivations, merged_root
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids
 from medinterp.data.splits import split_masks
 from medinterp.dictionaries.sae import TopKSAE
-from medinterp.sweep import pick_l1_coefficients, val_statistics
+from medinterp.sweep import find_run, pick_l1_coefficients, val_statistics
 
 REPO = Path(__file__).resolve().parents[1]
-
-
-def find_run(roots: list[Path], run_id: str) -> Path | None:
-    """The finished run folder ``run_id`` under any of ``roots`` (searched one level deep as well)."""
-    for r in roots:
-        for cand in (r / run_id, *r.glob(f"*/{run_id}")):
-            if (cand / "DONE.json").exists():
-                return cand
-    return None
 
 
 def main() -> None:
@@ -57,7 +48,7 @@ def main() -> None:
     args = ap.parse_args()
 
     table = pd.read_csv(args.config)
-    cal_rows = table[table.phase == "c-rcal"]
+    cal_rows = table[table.phase == "c-rcal2"]
     manifests = manifests_from_ids(read_harvest_ids(args.ids_dir), args.label_dir)
     masks = split_masks(pd.read_csv(args.split, dtype=str), {d: manifests[d] for d in args.datasets})
     for encoder, rows in cal_rows.groupby("encoder", sort=False):
