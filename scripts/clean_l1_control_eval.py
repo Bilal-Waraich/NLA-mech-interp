@@ -6,7 +6,7 @@ reads any arm against any other, e.g. the recipe check (``c-recipe``): ``ref-lrw
 control against the finished c-btk SAEs. ``--at-steps`` reads earlier checkpoints as well (training-length
 convergence). For each comparison and step, writes ``<out>/<NAME>/step_<s>/per_sae.csv`` (mean L0, FVE, dead
 latents on val), ``pairs.csv`` (S per seed pair) and ``summary.csv`` (the reference arm's seed-to-seed range, the
-control's values, ``outside_range``). A comparison with a run not finished under ``--runs`` is skipped and listed.
+control's values, ``outside_range``). A comparison with a run not finished under ``--runs``, or without its rows in the table, is skipped and listed.
 The test split is never read.
 
 Run (Kaggle CPU):
@@ -63,8 +63,13 @@ def main() -> None:
     masks = split_masks(pd.read_csv(args.split, dtype=str), {d: manifests[d] for d in args.datasets})
     readers, cache, skipped = {}, {}, []
     for name, ctl_phase, ctl_recipe, ref_phase, ref_recipe in compares:
-        runs = control_runs(table, ctl_phase, None if ctl_recipe == "-" else ctl_recipe,
-                            ref_phase, None if ref_recipe == "-" else ref_recipe)
+        try:
+            runs = control_runs(table, ctl_phase, None if ctl_recipe == "-" else ctl_recipe,
+                                ref_phase, None if ref_recipe == "-" else ref_recipe)
+        except ValueError as exc:  # rows absent from the table: skip this comparison, keep the others
+            skipped.append(name)
+            log(f"{name}: {exc}; skipped")
+            continue
         run_dirs = {r: find_run(args.runs, r) for r in runs.run_id}
         missing = sorted(r for r, p in run_dirs.items() if p is None)
         if missing:

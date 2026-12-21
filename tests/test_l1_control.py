@@ -27,7 +27,7 @@ def test_control_is_read_against_every_finished_seed_of_its_settings():
 
 def test_control_without_finished_seeds_is_refused():
     t = clean_table()
-    with pytest.raises(ValueError, match="fewer than two finished seeds"):
+    with pytest.raises(ValueError, match="fewer than two reference"):
         control_runs(t[~((t.phase == "c-btk") & (t.d_sae == 4096) & (t.k == 32) & (t.init_seed > 0))])
 
 

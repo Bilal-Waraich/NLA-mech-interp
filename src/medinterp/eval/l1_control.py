@@ -56,7 +56,7 @@ def control_runs(table: pd.DataFrame, control_phase: str = "c-l1ctl", control_re
     fin = _select(table, reference_phase, reference_recipe).merge(settings, on=keys).assign(arm=FINISHED)
     counts = fin.groupby(keys).size().reindex(pd.MultiIndex.from_frame(settings), fill_value=0)
     if (counts < 2).any():
-        raise ValueError(f"control settings with fewer than two finished seeds: {counts[counts < 2].to_dict()}")
+        raise ValueError(f"control settings with fewer than two reference ({FINISHED!r}) seeds: {counts[counts < 2].to_dict()}")
     return pd.concat([fin, ctl], ignore_index=True)
 
 
