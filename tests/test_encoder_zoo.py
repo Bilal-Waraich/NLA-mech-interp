@@ -37,11 +37,12 @@ def grey():
 def build_or_skip(name):
     try:
         return build_encoder(name)
-    except OSError as exc:  # weights not cached and no network
+    except OSError as exc:  # weights not cached, no network, or a gated repository without access
         pytest.skip(f"{name}: {exc}")
 
 
-@pytest.mark.parametrize("name,grid,d", [("raddino", 37, 768), ("txrv", 7, 1024), ("biomedclip", 14, 768)])
+@pytest.mark.parametrize("name,grid,d", [("raddino", 37, 768), ("txrv", 7, 1024), ("biomedclip", 14, 768),
+                                          ("dinov2", 37, 768), ("medsiglip", 32, 1152)])
 def test_final_map_shapes_and_random_copies_differ(name, grid, d, grey):
     enc, rnd = build_or_skip(name), build_or_skip(name + "_random")
     a, b = enc(view(enc, grey)), rnd(view(rnd, grey))
@@ -88,3 +89,61 @@ def test_unknown_names_are_refused():
         build_encoder("chexzero")
     with pytest.raises(ValueError):
         build_encoder("umedpt")
+
+
+def test_dinov2_matches_its_own_processor_at_518(grey):
+    from PIL import Image
+    from transformers import AutoImageProcessor
+
+    enc = build_or_skip("dinov2")
+    side = min(grey.shape)
+    y0, x0 = (grey.shape[0] - side) // 2, (grey.shape[1] - side) // 2
+    crop = grey[y0:y0 + side, x0:x0 + side]
+    proc = AutoImageProcessor.from_pretrained("facebook/dinov2-base")
+    x = proc(images=Image.fromarray((crop * 255).round().astype(np.uint8)).convert("RGB"),
+             size={"shortest_edge": 518}, crop_size={"height": 518, "width": 518}, return_tensors="pt")["pixel_values"]
+    with torch.no_grad():
+        ref = enc.final_map(enc.model, x)
+    # The processor resizes an 8-bit PIL image; we resize floats with torch's bicubic kernel. On 2026-12-21 that left
+    # 6 of 1,369 tokens below cosine 0.99 (lowest 0.979); 8-bit rounding alone gives a lowest of 0.994. So the bound is
+    # on the 1st percentile, with a looser floor for the few tokens the resampling kernels treat differently.
+    c = cosine(enc(view(enc, grey)), ref)
+    assert c.quantile(0.01) > 0.99 and c.min() > 0.97
+
+
+def test_siglip_wrapper_keeps_every_token_as_a_patch():
+    """MedSigLIP itself is gated; a tiny SigLIP vision tower checks the wrapper: no class token, grid from config."""
+    from transformers import SiglipVisionConfig, SiglipVisionModel
+
+    from medinterp.encoders.zoo import siglip_map_encoder
+
+    torch.manual_seed(0)
+    cfg = SiglipVisionConfig(image_size=32, patch_size=8, hidden_size=16, intermediate_size=32,
+                             num_hidden_layers=1, num_attention_heads=2)
+    enc = siglip_map_encoder("tiny", SiglipVisionModel(cfg), (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    view_ = torch.rand(2, 1, 32, 32)
+    out = enc(view_)
+    assert enc.size == 32 and out.shape == (2, 4, 4, 16)
+    with torch.no_grad():
+        tokens = enc.model(pixel_values=enc.prepare(view_)).last_hidden_state
+    assert torch.equal(out.reshape(2, 16, 16), tokens)
+    with pytest.raises(ValueError, match="multiple of patch size"):
+        siglip_map_encoder("bad", SiglipVisionModel(SiglipVisionConfig(
+            image_size=30, patch_size=8, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+            num_attention_heads=2)), (0.5,) * 3, (0.5,) * 3)
+
+
+def test_medsiglip_matches_its_own_processor(grey):
+    from PIL import Image
+    from transformers import AutoImageProcessor
+
+    enc = build_or_skip("medsiglip")
+    side = min(grey.shape)
+    y0, x0 = (grey.shape[0] - side) // 2, (grey.shape[1] - side) // 2
+    crop = grey[y0:y0 + side, x0:x0 + side]
+    proc = AutoImageProcessor.from_pretrained("google/medsiglip-448")
+    x = proc(images=Image.fromarray((crop * 255).round().astype(np.uint8)).convert("RGB"),
+             return_tensors="pt")["pixel_values"]
+    with torch.no_grad():
+        ref = enc.final_map(enc.model, x)
+    assert cosine(enc(view(enc, grey)), ref).min() > 0.98
