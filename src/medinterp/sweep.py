@@ -31,6 +31,7 @@ import pandas as pd
 import torch
 from safetensors.torch import save_file
 
+from .dictionaries.baselines import SOFT_FROZEN_MIN_COSINE, covariance_directions, isotropic_directions
 from .dictionaries.sae import TopKSAE
 from .dictionaries.recipes import recipe_overrides
 from .dictionaries.train import BatchTopKTrainer, TrainConfig
@@ -343,12 +344,17 @@ class RunResult:
 
 def train_run(row, data: dict[str, np.ndarray], train_rows: dict[str, np.ndarray], out_root: Path,
               device: str, deadline: float, log: Callable[[str], None], state_every: int = 2_000,
-              run_info: dict | None = None) -> RunResult:
+              run_info: dict | None = None, train_cov: torch.Tensor | None = None) -> RunResult:
     """Train (or continue) one row of the sweep table into ``out_root / run_id``.
 
     The state is saved every ``state_every`` steps and when ``time.time()`` passes ``deadline``; a later
     call continues from it. A run with ``DONE.json`` is skipped. ``run_info`` is merged into
     ``config.json`` (split hash, git revision, ...).
+
+    Decoder kinds (the row's ``decoder``): "trained"; "frozen_isotropic" and "frozen_covariance", random decoders that
+    are never updated; "soft_frozen", the trained recipe with decoder rows held near their initial direction.
+    ``train_cov`` is the covariance of the train rows for "frozen_covariance", for callers that train several such
+    rows on the same tokens; without it the run computes it.
     Raises ValueError for an unknown decoder kind.
     """
     out = Path(out_root) / row["run_id"]
@@ -357,14 +363,19 @@ def train_run(row, data: dict[str, np.ndarray], train_rows: dict[str, np.ndarray
     out.mkdir(parents=True, exist_ok=True)
     # The SAE's width follows the data: encoders differ (768 for RAD-DINO and BiomedCLIP, 1024 for UMedPT).
     cfg = replace(train_config(row), d_model=int(next(iter(data.values())).shape[1]))
-    fixed = None
+    fixed, min_cosine, decoder_info = None, None, {}
+    # Decoder seed = initialisation seed: the decoder is part of the run's initial state.
     if row["decoder"] == "frozen_isotropic":
-        from .dictionaries.baselines import isotropic_directions
-        # Decoder seed = initialisation seed: the decoder is part of the run's initial state.
         fixed = isotropic_directions(cfg.d_sae, cfg.d_model, int(row["init_seed"]))
+    elif row["decoder"] == "frozen_covariance":
+        cov = token_covariance(data, train_rows) if train_cov is None else train_cov
+        fixed = covariance_directions(cov, cfg.d_sae, int(row["init_seed"]))
+    elif row["decoder"] == "soft_frozen":
+        min_cosine = SOFT_FROZEN_MIN_COSINE
+        decoder_info = {"min_decoder_cosine": min_cosine}
     elif row["decoder"] != "trained":
         raise ValueError(f"unknown decoder kind {row['decoder']!r}")
-    cfg_dict = {**asdict(cfg), "decoder": row["decoder"], "fit_split": "train",
+    cfg_dict = {**asdict(cfg), "decoder": row["decoder"], **decoder_info, "fit_split": "train",
                 "data_fraction": float(row["data_fraction"]), "phase": row["phase"],
                 "setting": row["setting"], "run_id": row["run_id"], "device": device, **(run_info or {})}
     (out / "config.json").write_text(json.dumps(cfg_dict, indent=2, default=str))
@@ -373,7 +384,7 @@ def train_run(row, data: dict[str, np.ndarray], train_rows: dict[str, np.ndarray
         # "k" is what TopKSAE.from_checkpoint encodes with: d_sae for ReLU+L1, whose row k is only the target L0.
         save_dictionary(sae, out / f"step_{step}", {**cfg_dict, "step": step, "k": sae.k, "row_k": int(row["k"])})
 
-    trainer = BatchTopKTrainer(data, cfg, device, log, train_rows, on_checkpoint, fixed)
+    trainer = BatchTopKTrainer(data, cfg, device, log, train_rows, on_checkpoint, fixed, min_cosine)
     state_path = out / "state.pt"
     if state_path.exists():
         trainer.load_state_dict(torch.load(state_path, weights_only=False))
@@ -688,6 +699,18 @@ def train_token_covariance(acts, masks: Mapping[str, Mapping[str, np.ndarray]]) 
             n_img = x.shape[0] // acts.n_patches
             keep = np.repeat(train[img0:img0 + n_img], acts.n_patches)
             moments.add(x[torch.from_numpy(keep)])
+    return moments.covariance()
+
+
+def token_covariance(data: Mapping[str, np.ndarray], rows: Mapping[str, np.ndarray],
+                     rows_per_chunk: int = 1 << 16) -> torch.Tensor:
+    """Covariance of the given token rows of in-memory tokens, pooled over datasets: ``train_token_covariance`` for a
+    trainer that holds the tokens as arrays. Complexity: O(N_rows * d_model^2)."""
+    from .eval.stability import TokenMoments
+    moments = TokenMoments(int(next(iter(data.values())).shape[1]))
+    for name, tokens in data.items():
+        for start in range(0, len(rows[name]), rows_per_chunk):
+            moments.add(torch.from_numpy(tokens[rows[name][start:start + rows_per_chunk]]))
     return moments.covariance()
 
 

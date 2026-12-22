@@ -42,7 +42,7 @@ from medinterp.data.harvest_reader import HarvestActivations, merged_dataset_roo
 from medinterp.data.image_table import DATASETS, manifests_from_ids, read_harvest_ids
 from medinterp.data.splits import split_masks
 from medinterp.runinfo import git_revision, package_versions, sha256_file
-from medinterp.sweep import copy_unfinished_runs, parse_rows, train_run
+from medinterp.sweep import copy_unfinished_runs, parse_rows, token_covariance, train_run
 
 REPO = Path(__file__).resolve().parents[1]
 CHUNK_IMAGES = 512
@@ -114,12 +114,12 @@ def main() -> None:
         masks = split_masks(pd.read_csv(args.split, dtype=str), {d: manifests[d] for d in args.datasets})
         base_info = {"split_sha256": sha256_file(args.split), "git_revision": git_revision(REPO),
                      "packages": package_versions(), "config_file": str(args.config)}
-        loaded_key, data, group_info = None, None, None
+        loaded_key, data, group_info, train_cov = None, None, None, None
         for r in todo:
             row = table.loc[r]
             key = (row.encoder, row.normalisation)
             if key != loaded_key:
-                data = None     # free the previous group's tokens before reading the next
+                data, train_cov = None, None     # free the previous group's tokens before reading the next
                 if row.encoder not in explicit:
                     root = merged_root(row.encoder, args.harvest, args.datasets, args.merge_dir)
                 elif len(explicit[row.encoder]) == 1:
@@ -146,8 +146,11 @@ def main() -> None:
                     f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
 
             train_rows = {d: np.arange(a.shape[0]) for d, a in data.items()}
+            if row.decoder == "frozen_covariance" and train_cov is None:     # shared by the group's rows
+                train_cov = token_covariance(data, train_rows)
+                log(f"{row.encoder}: train-token covariance")
             res = train_run(row, data, train_rows, args.out, device, deadline, run_logger, args.state_every,
-                            run_info={**base_info, **group_info})
+                            run_info={**base_info, **group_info}, train_cov=train_cov)
             log(f"row {r} {row.run_id}: {res.status} at step {res.step} ({res.seconds / 60:.1f} min)")
             if res.status == "paused":
                 state.update(finished=False, paused=row.run_id)

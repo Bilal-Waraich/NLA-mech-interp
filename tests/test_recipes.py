@@ -134,3 +134,69 @@ def test_unknown_option_values_are_rejected():
     for kw in ({"main_loss": "sum"}, {"aux_loss": "x"}, {"decoder_renorm": "never"}):
         with pytest.raises(ValueError):
             BatchTopKTrainer(_data(), TrainConfig(**SMALL, **kw), **quiet)
+
+
+# ---------------------------------------------------------------- soft-frozen decoder null
+
+
+def _unit(w: torch.Tensor) -> torch.Tensor:
+    return w / w.norm(dim=-1, keepdim=True)
+
+
+def test_cap_projection_moves_only_rows_outside_the_cap():
+    from medinterp.dictionaries.train import project_to_cap
+    gen = torch.Generator().manual_seed(0)
+    anchor = _unit(torch.randn(200, 16, generator=gen))
+    rows = (anchor + 0.25 * torch.randn(200, 16, generator=gen)) * 3.0
+    before = (_unit(rows) * anchor).sum(-1)
+    inside = before >= 0.8
+    assert 20 < int(inside.sum()) < 180
+    out = project_to_cap(rows, anchor, 0.8)
+    assert torch.equal(out[inside], rows[inside])
+    moved, a, w = out[~inside], anchor[~inside], rows[~inside]
+    assert torch.allclose((_unit(moved) * a).sum(-1), torch.tensor(0.8), atol=1e-6)
+    assert torch.allclose(moved.norm(dim=-1), w.norm(dim=-1), rtol=1e-5)
+    # Nearest direction on the cap: it stays in the plane of the row and its anchor, on the row's side.
+    sine = (1 - before[~inside] ** 2).sqrt()
+    nearest = 0.8 * before[~inside] + 0.6 * sine
+    assert torch.allclose((_unit(moved) * _unit(w)).sum(-1), nearest, atol=1e-5)
+    # A row opposite to its anchor has no such plane; it must still land on finite values inside the cap.
+    flipped = project_to_cap(-anchor, anchor, 0.8)
+    assert torch.isfinite(flipped).all() and ((_unit(flipped) * anchor).sum(-1) >= 0.8 - 1e-6).all()
+
+
+@pytest.mark.parametrize("recipe", ["thesis", "ref"])
+def test_soft_frozen_decoder_stays_in_the_cap_and_differs_from_training_only_by_it(recipe):
+    cfg = _ref(recipe, steps=300, lr=5e-3, checkpoint_steps=(100, 200, 300))
+    start = _unit(BatchTopKTrainer(_data(), cfg, **quiet).params["W_dec"].detach().clone())
+    cosines = {}
+    for cap in (None, 0.8):
+        seen = []
+        sae = train_batchtopk(_data(), cfg, min_decoder_cosine=cap, **quiet,
+                              on_checkpoint=lambda step, s: seen.append((s.W_dec * start).sum(-1).min().item()))
+        cosines[cap] = seen
+    assert min(cosines[None]) < 0.79                                 # training alone leaves the cap
+    assert min(cosines[0.8]) >= 0.8 - 1e-5 and len(cosines[0.8]) == 3
+    assert not torch.allclose(_unit(sae.W_enc.T), start, atol=1e-2)  # the encoder is trained
+    # A cap that never binds is the trained SAE, bit for bit: same start, same batches, same updates.
+    free, loose = (train_batchtopk(_data(), cfg, min_decoder_cosine=c, **quiet) for c in (None, -1.0))
+    assert torch.equal(free.W_dec, loose.W_dec) and torch.equal(free.W_enc, loose.W_enc)
+
+
+def test_soft_frozen_decoder_resumes_and_rejects_bad_options():
+    cfg = _ref(steps=60, lr=5e-3)
+    full = train_batchtopk(_data(), cfg, min_decoder_cosine=0.8, **quiet)
+    first = BatchTopKTrainer(_data(), cfg, min_decoder_cosine=0.8, **quiet)
+    first.run(until_step=25)
+    buffer = io.BytesIO()
+    torch.save(first.state_dict(), buffer)
+    buffer.seek(0)
+    second = BatchTopKTrainer(_data(), cfg, min_decoder_cosine=0.8, **quiet)
+    second.load_state_dict(torch.load(buffer, weights_only=False))
+    second.run()
+    assert torch.equal(second.snapshot().W_dec, full.W_dec) and torch.equal(second.snapshot().W_enc, full.W_enc)
+    for bad in (1.0, 1.5, -1.1):
+        with pytest.raises(ValueError, match="min_decoder_cosine"):
+            BatchTopKTrainer(_data(), cfg, min_decoder_cosine=bad, **quiet)
+    with pytest.raises(ValueError, match="fixed_decoder"):
+        BatchTopKTrainer(_data(), cfg, fixed_decoder=torch.eye(64, 16) + 1, min_decoder_cosine=0.8, **quiet)

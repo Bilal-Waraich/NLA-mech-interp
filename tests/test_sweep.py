@@ -210,6 +210,44 @@ def test_frozen_decoder_run_keeps_its_decoder(tmp_path):
     assert torch.allclose(sae.W_dec, isotropic_directions(32, 1024, 0), atol=1e-6)
 
 
+def test_covariance_decoder_is_drawn_from_the_train_rows_anew_for_each_seed(tmp_path):
+    from medinterp.dictionaries.baselines import covariance_directions
+    from medinterp.sweep import token_covariance
+    data, rows = _data(), {"a": np.arange(0, 400), "b": np.arange(100, 500)}
+    data["a"][400:] *= 50                                              # held-out tokens must not shape the decoder
+    cov = token_covariance(data, rows)
+    x = np.concatenate([data["a"][:400], data["b"][100:]]).astype(np.float64)
+    assert np.allclose(cov.numpy(), np.cov(x.T), atol=1e-8)
+    decoders = []
+    for seed in (0, 1):
+        row = _row(decoder="frozen_covariance", run_id=f"toy_cov_i{seed}", init_seed=seed, data_seed=seed)
+        # Seed 0 lets the run compute the covariance, seed 1 gets it from the caller.
+        train_run(row, data, rows, tmp_path, "cpu", time.time() + 3600, lambda *_: None,
+                  train_cov=None if seed == 0 else cov)
+        sae = TopKSAE.from_checkpoint(tmp_path / f"toy_cov_i{seed}/step_40")
+        assert torch.allclose(sae.W_dec, covariance_directions(cov, 32, seed), atol=1e-6)
+        decoders.append(sae.W_dec)
+    assert not torch.allclose(decoders[0], decoders[1], atol=1e-2)
+    assert json.loads((tmp_path / "toy_cov_i0/config.json").read_text())["decoder"] == "frozen_covariance"
+
+
+def test_soft_frozen_run_starts_like_the_trained_run_and_keeps_the_cap(tmp_path):
+    from medinterp.dictionaries.baselines import SOFT_FROZEN_MIN_COSINE
+    from medinterp.dictionaries.train import BatchTopKTrainer
+    from medinterp.sweep import train_config
+    rows = {"a": np.arange(500), "b": np.arange(500)}
+    row = _row(decoder="soft_frozen", run_id="toy_soft", recipe="ref", l1_coeff=0.0)
+    train_run(row, _data(), rows, tmp_path, "cpu", time.time() + 3600, lambda *_: None)
+    start = BatchTopKTrainer(_data(), train_config(row), log=lambda *_: None).params["W_dec"].detach()
+    sae = TopKSAE.from_checkpoint(tmp_path / "toy_soft/step_40")
+    cosine = (sae.W_dec * start / start.norm(dim=-1, keepdim=True)).sum(-1)
+    assert (cosine >= SOFT_FROZEN_MIN_COSINE - 1e-5).all() and not torch.allclose(sae.W_dec, start, atol=1e-6)
+    cfg = json.loads((tmp_path / "toy_soft/config.json").read_text())
+    assert cfg["decoder"] == "soft_frozen" and cfg["min_decoder_cosine"] == SOFT_FROZEN_MIN_COSINE
+    with pytest.raises(ValueError, match="unknown decoder kind"):
+        train_run(_row(decoder="frozen"), _data(), rows, tmp_path, "cpu", 0.0, lambda *_: None)
+
+
 def test_decoder_diagnostic_summary_groups_seeds_and_adds_dead_latents():
     runs = pd.DataFrame({"run_id": ["a", "b", "c"], "d_sae": [1024, 1024, 4096], "k": [8, 8, 48],
                          "step": [20_000] * 3, "c_dec": [0.10, 0.20, 0.30]})

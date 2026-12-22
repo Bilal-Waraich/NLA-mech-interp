@@ -21,6 +21,8 @@ Options added for the protocol (all default to the behaviour above, which tests/
   train_rows              restricts sampling to the given token rows per dataset (e.g. the train split)
   checkpoint_steps        steps at which a copy of the dictionary is handed to ``on_checkpoint``
   fixed_decoder           a decoder that is never updated (frozen-decoder baseline); the encoder is trained
+  min_decoder_cosine      after every step, decoder rows are projected back to at least this cosine with their own
+                          initial direction (soft-frozen decoder baseline); everything else is the trained recipe
   architecture            "batchtopk" (default), "matryoshka" or "relu_l1" (WP1 phase 3, protocol section 5)
 
 Phase 3 architectures (build spec WP1):
@@ -191,6 +193,24 @@ class _BatchSampler:
         return np.concatenate(parts)
 
 
+def project_to_cap(rows: torch.Tensor, anchor: torch.Tensor, min_cosine: float) -> torch.Tensor:
+    """``rows`` with every row whose cosine to its ``anchor`` row is below ``min_cosine`` moved to the nearest
+    direction that has exactly that cosine; row norms are kept and rows inside the cap are returned unchanged.
+
+    ``anchor`` has unit rows. A row exactly opposite to its anchor has no nearest direction and becomes the anchor.
+    Shapes stay fixed, which the MPS backend needs (see ``BatchTopKTrainer.run``). Complexity: O(n_latents * d_model).
+    """
+    norm = rows.norm(dim=-1, keepdim=True)
+    unit = rows / norm
+    cosine = (unit * anchor).sum(-1, keepdim=True)
+    across = unit - cosine * anchor
+    # The floor keeps rounding noise of an opposite row from being blown up into a direction of its own.
+    across = across / across.norm(dim=-1, keepdim=True).clamp(min=1e-4)
+    moved = min_cosine * anchor + math.sqrt(1 - min_cosine ** 2) * across
+    moved = moved / moved.norm(dim=-1, keepdim=True) * norm
+    return torch.where(cosine < min_cosine, moved, rows)
+
+
 def _snapshot(params: dict[str, torch.Tensor], k: int) -> TopKSAE:
     with torch.no_grad():
         Wd = params["W_dec"] / params["W_dec"].norm(dim=-1, keepdim=True)
@@ -213,13 +233,18 @@ class BatchTopKTrainer:
     def __init__(self, data: dict[str, np.ndarray], cfg: TrainConfig, device: str = "cpu", log=print,
                  train_rows: dict[str, np.ndarray] | None = None,
                  on_checkpoint: Callable[[int, TopKSAE], None] | None = None,
-                 fixed_decoder: torch.Tensor | None = None) -> None:
+                 fixed_decoder: torch.Tensor | None = None, min_decoder_cosine: float | None = None) -> None:
         if cfg.architecture not in ARCHITECTURES:
             raise ValueError(f"architecture must be one of {ARCHITECTURES}, got {cfg.architecture!r}")
         for value, allowed, name in ((cfg.main_loss, MAIN_LOSSES, "main_loss"), (cfg.aux_loss, AUX_LOSSES, "aux_loss"),
                                      (cfg.decoder_renorm, DECODER_RENORMS, "decoder_renorm")):
             if value not in allowed:
                 raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
+        if min_decoder_cosine is not None:
+            if not -1.0 <= min_decoder_cosine < 1.0:
+                raise ValueError(f"min_decoder_cosine must be in [-1, 1), got {min_decoder_cosine}")
+            if fixed_decoder is not None:
+                raise ValueError("fixed_decoder never moves, so it cannot be combined with min_decoder_cosine")
         # Checked before any random number is drawn, so a bad config fails without side effects.
         self.prefixes = (matryoshka_prefixes(cfg.d_sae, cfg.matryoshka_fractions)
                          if cfg.architecture == "matryoshka" else (cfg.d_sae,))
@@ -256,6 +281,10 @@ class BatchTopKTrainer:
             "b_enc": torch.nn.Parameter(torch.zeros(cfg.d_sae, device=dev)),
             "b_dec": torch.nn.Parameter(torch.zeros(cfg.d_model, device=dev)),
         }
+        self.min_decoder_cosine = min_decoder_cosine
+        self.anchor = None
+        if min_decoder_cosine is not None:
+            self.anchor = (W_dec / W_dec.norm(dim=-1, keepdim=True)).to(dev)
         self.trainable = [p for p in self.params.values() if p.requires_grad]
         self.opt = torch.optim.Adam(self.trainable, lr=cfg.lr, betas=(0.9, 0.999))
         self.inactive = torch.zeros(cfg.d_sae, device=dev)
@@ -344,6 +373,9 @@ class BatchTopKTrainer:
             if not self.frozen_decoder and cfg.decoder_renorm == "after_step":
                 with torch.no_grad():
                     params["W_dec"].div_(params["W_dec"].norm(dim=-1, keepdim=True))
+            if self.anchor is not None:
+                with torch.no_grad():
+                    params["W_dec"].copy_(project_to_cap(params["W_dec"], self.anchor, self.min_decoder_cosine))
             self.step = step
 
             if step % cfg.log_every == 0 or step == 1:
@@ -360,7 +392,8 @@ class BatchTopKTrainer:
 
     def state_dict(self) -> dict:
         """CPU copy of everything needed to continue; the batch RNG state is a plain dict."""
-        return {"step": self.step,
+        extra = {} if self.anchor is None else {"anchor": self.anchor.detach().cpu().clone()}
+        return {**extra, "step": self.step,
                 "params": {n: p.detach().cpu().clone() for n, p in self.params.items()},
                 "opt": _to_cpu(self.opt.state_dict()),
                 "inactive": self.inactive.detach().cpu().clone(),
@@ -374,6 +407,8 @@ class BatchTopKTrainer:
                                  f"expected {tuple(p.shape)}")
             with torch.no_grad():
                 p.copy_(state["params"][n].to(self.device))
+        if self.anchor is not None:
+            self.anchor = state["anchor"].to(self.device)
         self.opt.load_state_dict(state["opt"])
         self.inactive = state["inactive"].to(self.device)
         self.sampler.rng.bit_generator.state = state["rng"]
@@ -393,7 +428,8 @@ def _to_cpu(obj):
 def train_batchtopk(data: dict[str, np.ndarray], cfg: TrainConfig, device: str = "cpu",
                     log=print, train_rows: dict[str, np.ndarray] | None = None,
                     on_checkpoint: Callable[[int, TopKSAE], None] | None = None,
-                    fixed_decoder: torch.Tensor | None = None) -> TopKSAE:
+                    fixed_decoder: torch.Tensor | None = None,
+                    min_decoder_cosine: float | None = None) -> TopKSAE:
     """Train on ``data`` = {dataset: float16[n_tokens, d_model]}; returns a CPU ``TopKSAE``.
 
     Parameters:
@@ -401,9 +437,11 @@ def train_batchtopk(data: dict[str, np.ndarray], cfg: TrainConfig, device: str =
       on_checkpoint    called as ``on_checkpoint(step, sae)`` at every step in ``cfg.checkpoint_steps``
       fixed_decoder    optional ``[d_sae, d_model]`` decoder that stays frozen (rows are unit-normalised
                        once); the encoder is initialised as its transpose, as in the thesis recipe
-    Raises ValueError for an unknown sampling mode, an empty ``train_rows`` entry or a decoder of the
-    wrong shape. Use ``BatchTopKTrainer`` directly to stop and resume a run.
+      min_decoder_cosine  optional cap in [-1, 1): decoder rows stay within this cosine of their initial
+                       direction (``project_to_cap`` after every step); not together with fixed_decoder
+    Raises ValueError for an unknown sampling mode, an empty ``train_rows`` entry, a decoder of the
+    wrong shape or a cap out of range. Use ``BatchTopKTrainer`` directly to stop and resume a run.
     """
-    trainer = BatchTopKTrainer(data, cfg, device, log, train_rows, on_checkpoint, fixed_decoder)
+    trainer = BatchTopKTrainer(data, cfg, device, log, train_rows, on_checkpoint, fixed_decoder, min_decoder_cosine)
     trainer.run()
     return trainer.snapshot()

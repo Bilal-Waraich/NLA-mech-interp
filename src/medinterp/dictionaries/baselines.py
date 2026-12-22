@@ -13,6 +13,8 @@ non-negative entries per row (per-token top-k), so density is matched by constru
                     hidden units) need a separate harvest.
   frozen_decoder_sae  random decoder that is never trained, encoder trained on the data (Korznikov et al.);
                     decoder either isotropic or drawn from the activation covariance
+  soft-frozen decoder  a trained SAE whose decoder rows must stay near their random start: ``train_batchtopk`` with
+                    ``min_decoder_cosine = SOFT_FROZEN_MIN_COSINE`` (Korznikov et al.)
   covariance_directions  random unit directions drawn from N(0, cov), the data-aware matching null
 """
 from __future__ import annotations
@@ -22,6 +24,9 @@ from dataclasses import dataclass
 import torch
 
 from .sae import TopKSAE
+
+# Defined in docs/specs/eval-protocol.md section 4.
+SOFT_FROZEN_MIN_COSINE = 0.8
 
 
 @dataclass
