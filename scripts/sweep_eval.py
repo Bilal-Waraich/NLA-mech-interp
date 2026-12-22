@@ -26,7 +26,9 @@ section 5 (``<out>/per_latent/``). ``--subspace`` adds subspace reproducibility 
 additional checks.
 
 Results are cached per (setting, step) under ``<out>/cache``; a cached item is not recomputed unless
-``--force``. Outputs: ``results.csv`` (tidy), ``pairs.csv``, ``fve.csv``, ``p11.csv``.
+``--force``. Outputs: ``results.csv`` (tidy), ``pairs.csv``, ``fve.csv``, ``p11.csv`` (nulls pooled, as recorded for
+the development data) and ``p11_by_null_kind.csv`` (protocol section 3, "Test per null kind"; only settings whose caches
+hold bootstrap samples).
 The eval tokens are those of the val split; the test split is never read here.
 
 Run:  ~/.venvs/nla-mech-interp/bin/python scripts/sweep_eval.py --phase0
@@ -58,6 +60,7 @@ from medinterp.eval.stability import TokenMoments, cosine_matrix, one_to_one
 from medinterp.eval.further_measures import (RecoveryProbes, absorption, attribution_ablation, decode_pooled,
                                              decoder_rows, image_features, joint_seed_overlap, pooled_activations,
                                              secondary_targets)
+from medinterp.eval.null_tests import p11_by_null_kind
 from medinterp.eval.stats import complete_separation
 from medinterp.eval.subspace import (effective_rank, explained_variance_in, matched_subset, overlap_of,
                                      project_out, right_singular_basis, whitening_map,
@@ -193,9 +196,10 @@ def evaluate_setting(setting: str, info: dict, step: int, tokens, cov, device: s
     d_sae, k = meta["d_sae"], meta["k"]
     order = sorted(runs, key=lambda r: (runs[r]["init_seed"], runs[r]["data_seed"]))
     saes = {r: TopKSAE.from_checkpoint(runs[r]["steps"][step]) for r in order}
-    result = {"fve": [], "tidy": [], "pairs": []}
+    result = {"fve": [], "tidy": [], "pairs": [], "fve_samples": {}}
     for r in order:
         sc = score_dictionary(saes[r], tokens, N_BOOT, CONFIDENCE, SEED, device)
+        result["fve_samples"][r] = sc.fve_samples.tolist()
         f, t = score_row(r, meta["kind"] if meta["kind"] == "trained" else meta["decoder"], setting, d_sae, k, step,
                          runs[r]["init_seed"], runs[r]["data_seed"], sc)
         result["fve"].append(f)
@@ -283,9 +287,10 @@ def evaluate_nulls(ctx, d_sae: int, k: int, tokens, device: str, pca_sample: tor
     nulls = {f"random_seed{s}": random_sae(d, d_sae, k, seed=s) for s in RANDOM_SAE_SEEDS}
     nulls["signed_pca"] = signed_pca(pca_sample, d, k)
     nulls["signed_basis"] = signed_basis(d, k)
-    result = {"fve": [], "tidy": []}
+    result = {"fve": [], "tidy": [], "fve_samples": {}}
     for name, enc in nulls.items():
         sc = score_dictionary(enc, tokens, N_BOOT, CONFIDENCE, SEED, device)
+        result["fve_samples"][name] = sc.fve_samples.tolist()
         kind = "random_sae" if name.startswith("random") else name
         f, t = score_row(name, kind, f"nulls_d{d_sae}_k{k}", enc.d_sae, k, 0, None, None, sc)
         result["fve"].append(f)
@@ -601,17 +606,23 @@ def run_further(settings: dict, ctx, device: str, out: Path, force: bool, refres
             + ", ".join(f"{d['dictionary']} {d['mean_recovered_share']:.3f}" for d in null_result["dictionaries"]))
 
 
-def p11_table(fve: pd.DataFrame) -> pd.DataFrame:
-    """P1.1 per (d_sae, k) at the final 20k checkpoint of phase-1 settings: trained seeds vs every null."""
-    rows = []
+def p11_groups(fve: pd.DataFrame):
+    """Yield (d_sae, k, trained rows, null rows) of the phase-1 settings at their final 20k checkpoint."""
     trained = fve[(fve.dictionary_kind == "trained") & fve.setting.str.match(r"^d\d+_k\d+_s20000$")
                   & (fve.step == 20_000)]
     for (d_sae, k), part in trained.groupby(["d_sae", "k"]):
         nulls = fve[(fve.dictionary_kind != "trained") & (fve.k == k)
                     & ((fve.setting == f"nulls_d{d_sae}_k{k}")
                        | (fve.setting == f"d{d_sae}_k{k}_s20000_frozeniso") & (fve.step == 20_000))]
-        if nulls.empty:
-            continue
+        if not nulls.empty:
+            yield d_sae, k, part, nulls
+
+
+def p11_table(fve: pd.DataFrame) -> pd.DataFrame:
+    """P1.1 per (d_sae, k), trained seeds against all nulls pooled: the development data's exploratory test, kept as
+    recorded. Tests per null kind are in ``p11_by_null_kind.csv`` (``medinterp.eval.null_tests``)."""
+    rows = []
+    for d_sae, k, part, nulls in p11_groups(fve):
         sep = complete_separation(part.value.to_numpy(), nulls.value.to_numpy())
         best = nulls.loc[nulls.value.idxmax()]
         rows.append({"d_sae": d_sae, "k": k, "n_trained": len(part), "n_null": len(nulls),
@@ -619,6 +630,20 @@ def p11_table(fve: pd.DataFrame) -> pd.DataFrame:
                      "best_null_value": best.value, "gap": sep.gap, "separated": sep.separated,
                      "p_exact": sep.p_value})
     return pd.DataFrame(rows)
+
+
+def p11_null_kind_table(fve: pd.DataFrame, samples: dict) -> tuple[pd.DataFrame, list[str]]:
+    """P1.1 per null kind for the same settings as ``p11_table``, and the settings left out because their caches were
+    written before bootstrap samples were saved (the test against PCA and basis needs them)."""
+    kept, without_samples = [], []
+    for d_sae, k, part, nulls in p11_groups(fve):
+        # PCA and basis have 2 * d_model latents; the table groups them with the setting they are matched to.
+        group = pd.concat([part, nulls.assign(d_sae=d_sae)])
+        if all((r.setting, int(r.step), r.dictionary) in samples for r in group.itertuples()):
+            kept.append(group)
+        else:
+            without_samples.append(f"d{d_sae}_k{k}")
+    return (p11_by_null_kind(pd.concat(kept), samples) if kept else pd.DataFrame()), without_samples
 
 
 def _coordinate_variants(cov: torch.Tensor) -> dict[str, dict]:
@@ -848,10 +873,13 @@ def main() -> None:
         log(f"wrote {args.out}")
         return
 
-    fve, tidy_rows, pairs = [], [], []
+    fve, tidy_rows, pairs, samples = [], [], [], {}
     for f in sorted(cache.glob("*/*.json")):
         res = json.loads(f.read_text())
         fve += res["fve"]
+        saved = res.get("fve_samples", {})
+        samples.update({(r["setting"], int(r["step"]), r["dictionary"]): np.asarray(saved[r["dictionary"]])
+                        for r in res["fve"] if r["dictionary"] in saved})
         tidy_rows += res["tidy"]
         pairs += res.get("pairs", [])
     fve = pd.DataFrame(fve)
@@ -863,6 +891,12 @@ def main() -> None:
         p11.to_csv(args.out / "p11.csv", index=False)
         if not p11.empty:
             log("P1.1 (val, exploratory):\n" + p11.to_string(index=False))
+        by_kind, without_samples = p11_null_kind_table(fve, samples)
+        if not by_kind.empty:
+            by_kind.to_csv(args.out / "p11_by_null_kind.csv", index=False)
+            log("P1.1 per null kind (val):\n" + by_kind.to_string(index=False))
+        if without_samples:
+            log(f"P1.1 per null kind: no saved bootstrap samples for {without_samples}, left out")
         if "mean_l0" in fve:
             arch = p11_architectures_table(fve)
             arch.to_csv(args.out / "p11_architectures.csv", index=False)

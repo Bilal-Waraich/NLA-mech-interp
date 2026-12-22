@@ -245,6 +245,7 @@ def v1_pooled_activations(ctx, pooling: str) -> dict[str, np.ndarray]:
 
 def main_v1(args) -> None:
     from medinterp.eval.probing import eval_images, mean_cross_auroc_statistic, sparse_probe_transfer_tuned
+    from medinterp.eval.null_tests import null_kind_tests
     from medinterp.eval.stats import cluster_bootstrap, complete_separation
     from medinterp.runinfo import write_config
     from medinterp.stage0_v1 import TIDY_COLUMNS, load_context, null_specs, parse_sae_args, tidy_row, trained_spec
@@ -359,6 +360,16 @@ def main_v1(args) -> None:
                                "difference_to_best_null": diffs}
         log(f"{metric}: {comparisons[metric]}")
     summary["trained_vs_null"] = comparisons
+
+    # Protocol section 3, "Test per null kind": the rows above pool the nulls and stay for older readers.
+    kinds = {s.name: s.kind for s in specs if s.kind != "trained"}
+    summary["trained_vs_null_by_kind"] = {}
+    for metric in comparisons:
+        value = {n: points[(n, metric)] for n in trained + nulls if (n, metric) in points}
+        by_kind = null_kind_tests({n: value[n] for n in trained}, {n: value[n] for n in nulls if n in value}, kinds,
+                                  {n: samples[(n, metric)] for n in value})
+        summary["trained_vs_null_by_kind"][metric] = by_kind.to_dict("records")
+        log(f"{metric} per null kind:\n{by_kind.to_string(index=False)}")
 
     pd.DataFrame(recon_rows).to_csv(out / "recon.csv", index=False)
     pd.DataFrame(probe_rows).to_csv(out / "probe_transfer.csv", index=False)
