@@ -64,3 +64,18 @@ def image_codes(acts: ArchivedActivations, enc: Encoder, pooling: str = "max", i
             result[img0:img0 + n_img] = enc.encode(x).view(n_img, acts.n_patches, -1).mean(1).numpy()
         out[name] = result
     return out
+
+
+@torch.no_grad()
+def image_max_codes_of_rows(acts, enc: Encoder, rows: dict[str, np.ndarray], device: str = "cpu",
+                            images_per_chunk: int = 256) -> np.ndarray:
+    """Per-image max codes of the given image rows only, ``float32 [sum of rows, n_latents]``, datasets in the order of
+    ``rows``. ``acts`` needs ``tokens(dataset, rows)`` and ``n_patches`` (``HarvestActivations``); ``enc`` must already
+    be on ``device``. Complexity: O(N_tokens of the rows * d_model * n_latents)."""
+    parts = []
+    for name, wanted in rows.items():
+        for lo in range(0, len(wanted), images_per_chunk):
+            chunk = wanted[lo:lo + images_per_chunk]
+            codes = enc.encode(acts.tokens(name, chunk).to(device))
+            parts.append(codes.view(len(chunk), acts.n_patches, -1).amax(1).float().cpu().numpy())
+    return np.concatenate(parts)
